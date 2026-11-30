@@ -127,8 +127,9 @@ export type Target = ElementTarget | CoordinateTarget;
 export interface ClickOptions {
   button?: "left" | "right" | "middle";
   clickCount?: number; // 1, 2, 3
-  modifiers?: ("command" | "control" | "alt" | "shift")[];
+  modifiers?: string[];
   strategy?: "auto" | "a11y" | "event";
+  appRef?: AppRef;
 }
 
 export interface TypeOptions {
@@ -145,6 +146,7 @@ export interface KeyOptions {
 
 export interface ScrollOptions {
   target?: Target;
+  appRef?: AppRef;
   deltaX?: number;
   deltaY?: number;
   delta?: number; // legacy shorthand

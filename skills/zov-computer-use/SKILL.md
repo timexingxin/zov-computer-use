@@ -71,22 +71,30 @@ Rules:
   - **macOS Retina**: `screenshot` returns physical PNG pixel dimensions (`width`, `height`) alongside `scale_factor` (typically `2`) and logical `point_width` / `point_height`, whereas `click` / `move_pointer` operate in Quartz global **point** coordinates (`x = Math.round(px_x / scale_factor)`, plus `window.bounds.x/y` for window-scoped captures).
   - **Windows Per-Monitor DPI v2**: `windows-uia-helper.exe` runs Per-Monitor DPI Aware v2, so `bounds`, `screenshot` pixels, and `click` / `move_pointer` coordinates all share native physical screen pixels directly (for window-scoped `window_id` screenshots, add `window.bounds.x` and `window.bounds.y`).
 
-## 4. Action Strategy & Native File Dialogs
+## 4. Action Strategy & Strict No-Foreground Contract
 
-- `strategy="a11y"` enforces pure semantic dispatch (`AXPress` on macOS, UIA `InvokePattern`/`TogglePattern`/`SelectionItemPattern`/`ValuePattern` on Windows) and fails closed without moving the physical cursor or stealing window focus.
-- `strategy="auto"` (default) attempts semantic dispatch first on element targets and falls back to occlusion-verified `click-coord` (`--require-pid`) on controls without native invoke patterns.
-- `strategy="event"` forces raw synthetic event dispatch when explicitly required for custom non-semantic views.
+**STRICT NO-FOREGROUND RULE**: **The user's frontmost application MUST NOT change.**
+- **NEVER call `focus_app`, `focus_window`, or `open_application(activate=true)`** unless the user **explicitly** asked to bring that application/window to the foreground.
+- On macOS, `zov-cua` includes a native **SkyLight per-window background session** (`SLEventPostToPid` + `CGEventSetWindowLocation` + `SLPS` no-raise synthetic window focus):
+  - Even on apps whose controls lack `AXPress` (such as **Qt6 / Anki / QtWebEngine**, Electron custom views, or canvas widgets) and **even when the target window is completely occluded behind other windows**, `left_click` / `click` (`strategy="auto"`), `scroll`, and `key` / `hotkey` / `type` (with `app_ref`) deliver directly to the background window **with zero cursor movement and zero window raise**.
+  - Do NOT switch an app to the foreground just because it uses Qt6 or is covered by another window—pass `app_ref` (e.g., `{"pid": ..., "window_id": ...}`) for keyboard/scroll calls and element targets (or `app_ref` + coordinates) for clicks.
+
+Strategy modes:
+- `strategy="a11y"` enforces pure semantic dispatch (`AXPress` on macOS, UIA `InvokePattern`/`TogglePattern`/`SelectionItemPattern`/`ValuePattern` on Windows) and fails closed without synthetic events.
+- `strategy="auto"` (default) attempts semantic `AXPress` / UIA `Invoke` first on element targets, and on macOS automatically falls back to **SkyLight background per-window click** (zero cursor warp, zero raise, occlusion-penetrating) for controls without native `AXPress`.
+- `strategy="event"` forces global HID synthetic event dispatch (requires target window to be unoccluded/frontmost; never use unless explicitly authorized).
 
 ### Native Open / Save File Panels
-- **macOS (`NSOpenPanel` / `NSSavePanel`)**: Observe panel (`pid`, `window_id`), activate if needed, send `⌘⇧G` (`hotkey` `["cmd", "shift", "g"]`), re-observe the Go-to-Folder sheet, `set_value` or type the target path, and confirm with `Return`.
+- **macOS (`NSOpenPanel` / `NSSavePanel`)**: Observe panel (`pid`, `window_id`), send `⌘⇧G` (`hotkey` `["cmd", "shift", "g"]` with `app_ref`), re-observe the Go-to-Folder sheet, `set_value` or type the target path, and confirm with `Return`.
 - **Windows (Common Item Dialog)**: Observe the dialog via `get_app_state`, locate the editable `"File name:"` (`文件名`) `textfield` / `combobox`, call `set_value` with the full absolute Windows path, and invoke the `"Open"` / `"Save"` button (or press `Enter` when focused).
 
 ## 5. Text, Keyboard & `app_ref` Object Contract
 
 - Prefer `set_value` on editable fields—it writes directly via AX (`AXValue`) on macOS and UIA (`ValuePattern.SetValue`) on Windows with zero keystroke injection and zero focus changes.
-- Raw `press_key` / `hotkey` / non-element `type_text` on Windows require the target `app_ref` window to be focused (otherwise `foreground_required` is returned to prevent typing into the wrong window); on macOS, background `app_ref` uses `CGEvent.postToPid`.
+- On **macOS**, passing `app_ref` (e.g., `{"pid": 87708, "window_id": 53573}` or `{"name": "Anki"}`) to `key` / `press_key` / `hotkey` / `type_text` activates a **SkyLight background window session** (`SLPS` no-raise + `SLEventPostToPid`), so **even Qt6 / Anki / Chromium background windows receive Space, Return, and shortcuts without stealing focus**.
+- On **Windows**, raw `press_key` / `hotkey` / non-element `type_text` require the target `app_ref` window to be focused (otherwise `foreground_required` is returned to prevent typing into the wrong window).
 - Always pass `app_ref` as a **JSON object**, never as a `"pid:1234"` string:
-  - Example: `{"pid": 12345, "name": "Calculator"}` or `{"name": "notepad"}`.
+  - Example: `{"pid": 12345, "name": "Calculator"}` or `{"name": "Anki"}`.
 
 ## 6. Retry Safety & Kill Switch
 

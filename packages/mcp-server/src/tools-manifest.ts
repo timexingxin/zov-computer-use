@@ -227,7 +227,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
   },
   {
     name: "scroll",
-    description: "Scroll the view vertically or horizontally at the current pointer or optional target.",
+    description: "Scroll the view vertically or horizontally at the target element, background app_ref window, or current pointer.",
     inputSchema: {
       type: "object",
       properties: {
@@ -235,7 +235,9 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
         deltaX: { type: "number", description: "Horizontal scroll amount" },
         delta: { type: "number", description: "Legacy shorthand for vertical scroll deltaY" },
         direction: { type: "string", enum: ["up", "down", "left", "right"] },
-        target: { type: "object", description: "Optional element or coordinate target to move over before scrolling" },
+        target: { type: "object", description: "Optional element or coordinate target" },
+        app_ref: { type: "object", description: "Optional background application/window reference" },
+        strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
       },
     },
   },

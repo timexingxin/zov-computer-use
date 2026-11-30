@@ -491,13 +491,14 @@ export class MCPServer {
           button: args.button || "left",
           strategy: args.strategy,
           modifiers: parsedMods,
+          appRef: args.app_ref,
         });
         const ref = this.resolveRefForStateId(args.target?.state_id, args.app_ref);
         return await this.attachPostActionState(clickReceipt, args.return_state, ref);
       }
 
       case "double_click": {
-        const receipt = await this.adapter.doubleClick(args.target, args);
+        const receipt = await this.adapter.doubleClick(args.target, { ...args, appRef: args.app_ref });
         return await this.attachPostActionState(
           receipt,
           args.return_state,
@@ -506,7 +507,7 @@ export class MCPServer {
       }
 
       case "triple_click": {
-        const receipt = await this.adapter.click(args.target, { ...args, clickCount: 3 });
+        const receipt = await this.adapter.click(args.target, { ...args, clickCount: 3, appRef: args.app_ref });
         return await this.attachPostActionState(
           receipt,
           args.return_state,
@@ -515,7 +516,7 @@ export class MCPServer {
       }
 
       case "right_click": {
-        const receipt = await this.adapter.rightClick(args.target, args);
+        const receipt = await this.adapter.rightClick(args.target, { ...args, appRef: args.app_ref });
         return await this.attachPostActionState(
           receipt,
           args.return_state,
@@ -524,7 +525,7 @@ export class MCPServer {
       }
 
       case "middle_click": {
-        const receipt = await this.adapter.click(args.target, { ...args, button: "middle" });
+        const receipt = await this.adapter.click(args.target, { ...args, button: "middle", appRef: args.app_ref });
         return await this.attachPostActionState(
           receipt,
           args.return_state,
@@ -537,7 +538,7 @@ export class MCPServer {
         return await this.adapter.movePointer(args.x, args.y);
 
       case "scroll":
-        return await this.adapter.scroll(args);
+        return await this.adapter.scroll({ ...args, appRef: args.app_ref });
 
       case "left_click_drag":
         if (this.adapter.drag) {
@@ -608,6 +609,7 @@ export class MCPServer {
       // --- Window & App ---
       case "launch_app":
       case "open_application": {
+        const shouldActivate = args.activate ?? (this.adapter.platform === "win32");
         if (args.pid && !args.name && !args.bundle_id) {
           const appsBefore = await this.adapter.listApps();
           const existing = appsBefore.find((a) => a.pid === args.pid);
@@ -615,14 +617,14 @@ export class MCPServer {
             throw new AppNotFoundError(String(args.pid));
           }
           let focused = existing.active;
-          if (args.activate ?? true) {
+          if (shouldActivate) {
             focused = await this.adapter.focusApp({ pid: args.pid });
           }
           const appsAfter = await this.adapter.listApps();
           return appsAfter.find((a) => a.pid === args.pid) || { ...existing, active: Boolean(focused) };
         }
         const targetIdent = args.bundle_id || args.name;
-        return await this.adapter.launchApp(targetIdent, args.activate ?? true);
+        return await this.adapter.launchApp(targetIdent, shouldActivate);
       }
 
       case "focus_app":

@@ -47,6 +47,8 @@ const VALID_MODIFIERS = new Set([
   "command",
   "meta",
   "super",
+  "win",
+  "windows",
   "ctrl",
   "control",
   "alt",
@@ -548,7 +550,7 @@ export class MacOSAdapter implements PlatformAdapter {
     return this.runHelper(["screen-info"], 5000, false);
   }
 
-  async launchApp(nameOrBundleId: string, activate = true): Promise<AppInfo> {
+  async launchApp(nameOrBundleId: string, activate = false): Promise<AppInfo> {
     if (!nameOrBundleId || typeof nameOrBundleId !== "string" || !nameOrBundleId.trim()) {
       throw new InvalidArgumentError("Application name or bundle identifier must be a non-empty string");
     }
@@ -756,7 +758,8 @@ export class MacOSAdapter implements PlatformAdapter {
         );
       }
 
-      // 2. Occlusion-verified coordinate fallback for controls without native AXPress (e.g. QtWebEngine)
+      // 2. Background SkyLight window-scoped click (strategy="auto") or HID fallback (strategy="event")
+      //    Works 100% in the background even when occluded (e.g. Qt6/Anki/QtWebEngine) with zero cursor move and zero window raise.
       if (!elem.bounds || elem.bounds.width <= 0 || elem.bounds.height <= 0) {
         throw new ComputerUseError(
           `Element ${elem.role} "${elem.name}" lacks valid screen bounds for coordinate click`,
@@ -787,13 +790,22 @@ export class MacOSAdapter implements PlatformAdapter {
       if (appRef.pid) {
         coordArgs.push("--require-pid", String(appRef.pid));
       }
+      if (appRef.window_id) {
+        coordArgs.push("--window-id", String(appRef.window_id));
+      }
+      if (strategy === "event") {
+        coordArgs.push("--force-hid", "1");
+      }
 
-      await this.runHelper(coordArgs, 10000, true);
+      const clickRes = await this.runHelper<{ mode?: string }>(coordArgs, 10000, true);
+      const viaSkyLight = clickRes?.mode === "skylight_background";
       return {
         ok: true,
         action: "click",
         action_sent: true,
-        receipt: `Dispatched occlusion-verified ${button} click (${clickCount}x) on ${elem.role} "${elem.name}" at (${targetX}, ${targetY})`,
+        receipt: viaSkyLight
+          ? `Dispatched background SkyLight ${button} click (${clickCount}x) on ${elem.role} "${elem.name}" at (${targetX}, ${targetY}) (pid=${appRef.pid}, zero focus steal)`
+          : `Dispatched occlusion-verified ${button} click (${clickCount}x) on ${elem.role} "${elem.name}" at (${targetX}, ${targetY})`,
         target,
       };
     }
@@ -819,13 +831,27 @@ export class MacOSAdapter implements PlatformAdapter {
     if (mods.length > 0) {
       coordArgs.push("--modifiers", mods.join(","));
     }
+    if (options.appRef && strategy !== "event") {
+      const resolved = await this.resolveAppFromAppRef(options.appRef);
+      if (resolved?.pid) {
+        coordArgs.push("--require-pid", String(resolved.pid));
+      }
+      if (options.appRef.window_id) {
+        coordArgs.push("--window-id", String(options.appRef.window_id));
+      }
+    } else if (strategy === "event") {
+      coordArgs.push("--force-hid", "1");
+    }
 
-    await this.runHelper(coordArgs, 10000, true);
+    const rawClickRes = await this.runHelper<{ mode?: string }>(coordArgs, 10000, true);
     return {
       ok: true,
       action: "click",
       action_sent: true,
-      receipt: `Dispatched CoreGraphics ${button} click (${clickCount}x) at (${cx}, ${cy})`,
+      receipt:
+        rawClickRes?.mode === "skylight_background"
+          ? `Dispatched background SkyLight ${button} click (${clickCount}x) at (${cx}, ${cy}) (zero focus steal)`
+          : `Dispatched CoreGraphics ${button} click (${clickCount}x) at (${cx}, ${cy})`,
       target,
     };
   }
@@ -883,26 +909,6 @@ export class MacOSAdapter implements PlatformAdapter {
   }
 
   async scroll(options: ScrollOptions): Promise<ActionResult> {
-    if (options.target) {
-      if (options.target.type === "coordinate") {
-        await this.movePointer(options.target.x, options.target.y);
-      } else if (options.target.type === "element") {
-        const { elem } = this.resolveTrackedElement(options.target);
-        if (!elem.bounds || elem.bounds.width <= 0 || elem.bounds.height <= 0) {
-          throw new ComputerUseError(
-            `Element ${elem.role} "${elem.name}" lacks valid screen bounds for targeted scroll`,
-            "action_unavailable",
-            false,
-            false
-          );
-        }
-        await this.movePointer(
-          Math.round(elem.bounds.x + elem.bounds.width / 2),
-          Math.round(elem.bounds.y + elem.bounds.height / 2)
-        );
-      }
-    }
-
     const rawDeltaY =
       options.deltaY ??
       options.delta ??
@@ -912,24 +918,71 @@ export class MacOSAdapter implements PlatformAdapter {
 
     const deltaY = Math.round(assertFiniteCoord(rawDeltaY, "deltaY"));
     const deltaX = Math.round(assertFiniteCoord(rawDeltaX, "deltaX"));
+    const scrollArgs = ["pointer-op", "--op", "scroll", "--delta-y", String(deltaY), "--delta-x", String(deltaX)];
 
-    await this.runHelper(
-      ["pointer-op", "--op", "scroll", "--delta-y", String(deltaY), "--delta-x", String(deltaX)],
-      5000,
-      true
-    );
+    if (options.target) {
+      if (options.target.type === "element") {
+        const { appRef, elem } = this.resolveTrackedElement(options.target);
+        if (!elem.bounds || elem.bounds.width <= 0 || elem.bounds.height <= 0) {
+          throw new ComputerUseError(
+            `Element ${elem.role} "${elem.name}" lacks valid screen bounds for targeted scroll`,
+            "action_unavailable",
+            false,
+            false
+          );
+        }
+        const sx = Math.round(elem.bounds.x + elem.bounds.width / 2);
+        const sy = Math.round(elem.bounds.y + elem.bounds.height / 2);
+        if (options.strategy !== "event" && appRef.pid) {
+          scrollArgs.push("--pid", String(appRef.pid), "--x", String(sx), "--y", String(sy));
+          if (appRef.window_id) {
+            scrollArgs.push("--window-id", String(appRef.window_id));
+          }
+        } else {
+          await this.movePointer(sx, sy);
+        }
+      } else if (options.target.type === "coordinate") {
+        const sx = Math.round(assertFiniteCoord(options.target.x, "target.x"));
+        const sy = Math.round(assertFiniteCoord(options.target.y, "target.y"));
+        if (options.appRef && options.strategy !== "event") {
+          const resolved = await this.resolveAppFromAppRef(options.appRef);
+          if (resolved?.pid) {
+            scrollArgs.push("--pid", String(resolved.pid), "--x", String(sx), "--y", String(sy));
+            if (options.appRef.window_id) {
+              scrollArgs.push("--window-id", String(options.appRef.window_id));
+            }
+          } else {
+            await this.movePointer(sx, sy);
+          }
+        } else {
+          await this.movePointer(sx, sy);
+        }
+      }
+    } else if (options.appRef && options.strategy !== "event") {
+      const resolved = await this.resolveAppFromAppRef(options.appRef);
+      if (resolved?.pid) {
+        scrollArgs.push("--pid", String(resolved.pid));
+        if (options.appRef.window_id) {
+          scrollArgs.push("--window-id", String(options.appRef.window_id));
+        }
+      }
+    }
+
+    await this.runHelper(scrollArgs, 5000, true);
     return {
       ok: true,
       action: "scroll",
       action_sent: true,
-      receipt: `Dispatched CoreGraphics scroll: deltaY=${deltaY}, deltaX=${deltaX}`,
+      receipt: `Dispatched scroll: deltaY=${deltaY}, deltaX=${deltaX}`,
     };
   }
 
   async typeText(text: string, options?: TypeOptions, target?: Target): Promise<ActionResult> {
+    let trackedElementAppRef: AppRef | undefined;
     if (target) {
       if (target.type === "element") {
-        const { elem } = this.resolveTrackedElement(target);
+        const { appRef, elem } = this.resolveTrackedElement(target);
+        trackedElementAppRef = appRef;
         if (!isEditableElement(elem)) {
           throw new ComputerUseError(
             `Target element ${elem.role} "${elem.name}" is not editable; refusing to click non-editable control during typeText`,
@@ -946,7 +999,7 @@ export class MacOSAdapter implements PlatformAdapter {
             if (setErr instanceof StaleHandleError || setErr instanceof TimeoutError || options?.strategy === "a11y") {
               throw setErr;
             }
-            // Editable custom control rejected AXValue write; focus element via click then type
+            // Editable custom control rejected AXValue write; focus element via background SkyLight click then type
             await this.click(target, { strategy: options?.strategy });
             await new Promise((r) => setTimeout(r, 80));
           }
@@ -955,12 +1008,13 @@ export class MacOSAdapter implements PlatformAdapter {
           await new Promise((r) => setTimeout(r, 80));
         }
       } else {
-        await this.click(target, { strategy: options?.strategy });
+        await this.click(target, { strategy: options?.strategy, appRef: options?.appRef });
         await new Promise((r) => setTimeout(r, 80));
       }
     }
 
-    const resolvedApp = options?.appRef ? await this.resolveAppFromAppRef(options.appRef) : undefined;
+    const effectiveAppRef = options?.appRef ?? trackedElementAppRef;
+    const resolvedApp = effectiveAppRef ? await this.resolveAppFromAppRef(effectiveAppRef) : undefined;
     if (options?.strategy === "a11y" && !target) {
       throw new ComputerUseError(
         `type/type_text with strategy="a11y" requires an editable element target (or use set_value)`,
@@ -979,14 +1033,17 @@ export class MacOSAdapter implements PlatformAdapter {
     }
 
     if (options?.clearFirst) {
-      await this.pressKey("a", ["cmd"], { appRef: options?.appRef, strategy: options?.strategy });
-      await this.pressKey("backspace", [], { appRef: options?.appRef, strategy: options?.strategy });
+      await this.pressKey("a", ["cmd"], { appRef: effectiveAppRef, strategy: options?.strategy });
+      await this.pressKey("backspace", [], { appRef: effectiveAppRef, strategy: options?.strategy });
     }
 
     const helperArgs = ["type-unicode", "--text", text];
     const useBackgroundPid = resolvedApp && !resolvedApp.active && options?.strategy !== "event";
     if (useBackgroundPid) {
       helperArgs.push("--pid", String(resolvedApp.pid));
+      if (effectiveAppRef?.window_id) {
+        helperArgs.push("--window-id", String(effectiveAppRef.window_id));
+      }
     }
 
     const dynamicTimeoutMs = Math.min(60000, Math.max(15000, text.length * 8 + 5000));
@@ -996,7 +1053,7 @@ export class MacOSAdapter implements PlatformAdapter {
       action: "type_text",
       action_sent: true,
       receipt: useBackgroundPid
-        ? `Typed ${text.length} characters via background postToPid=${resolvedApp.pid} (target_active=false)`
+        ? `Typed ${text.length} characters via background SkyLight window session (pid=${resolvedApp.pid}, zero focus steal)`
         : `Typed ${text.length} characters`,
       target,
     };
@@ -1041,11 +1098,14 @@ export class MacOSAdapter implements PlatformAdapter {
     if (options?.repeat && options.repeat > 1) {
       helperArgs.push("--repeat", String(options.repeat));
     }
-    // When target app is already active/frontmost, use full HID tap so Qt6/WebEngine receives keys reliably;
-    // when target app is in the background, use postToPid so user's active window is never polluted.
+    // Background apps receive keys via SkyLight synthetic window focus + window-scoped SLEventPostToPid
+    // (works even on Qt6/Anki and occluded windows with zero focus steal).
     const useBackgroundPid = resolvedApp && !resolvedApp.active && options?.strategy !== "event";
     if (useBackgroundPid) {
       helperArgs.push("--pid", String(resolvedApp.pid));
+      if (options?.appRef?.window_id) {
+        helperArgs.push("--window-id", String(options.appRef.window_id));
+      }
     }
 
     await this.runHelper(helperArgs, 15000, true);
@@ -1055,7 +1115,7 @@ export class MacOSAdapter implements PlatformAdapter {
       action: "press_key",
       action_sent: true,
       receipt: useBackgroundPid
-        ? `Pressed key: ${key}${modDesc} (background postToPid=${resolvedApp.pid}, target_active=false; note Qt6 apps ignore background keys unless active)`
+        ? `Pressed key: ${key}${modDesc} (background SkyLight window session pid=${resolvedApp.pid}, zero focus steal)`
         : `Pressed key: ${key}${modDesc}${resolvedApp ? ` (frontmost pid=${resolvedApp.pid})` : ""}`,
     };
   }

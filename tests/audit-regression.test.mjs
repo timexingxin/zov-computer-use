@@ -295,10 +295,34 @@ test("R6 + B6 + B9: clearFirst, scroll.target/delta, and exact element center co
     ]),
   });
 
-  // scroll with element target moves to exact center (300, 350) and uses legacy delta
+  // scroll with element target under default strategy='auto' dispatches background SkyLight scroll at exact center (300, 350) with ZERO cursor move
   await adapter.scroll({
     target: { type: "element", state_id: "s_r6", index: 0 },
     delta: 120,
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], [
+    "pointer-op",
+    "--op",
+    "scroll",
+    "--delta-y",
+    "120",
+    "--delta-x",
+    "0",
+    "--pid",
+    "300",
+    "--x",
+    "300",
+    "--y",
+    "350",
+  ]);
+
+  // scroll with strategy='event' (or coordinate without appRef) moves physical cursor then scrolls
+  calls.length = 0;
+  await adapter.scroll({
+    target: { type: "element", state_id: "s_r6", index: 0 },
+    delta: 120,
+    strategy: "event",
   });
   assert.deepEqual(calls[0], ["pointer-op", "--op", "move", "--x", "300", "--y", "350"]);
   assert.deepEqual(calls[1], ["pointer-op", "--op", "scroll", "--delta-y", "120", "--delta-x", "0"]);
