@@ -181,7 +181,7 @@ class Client:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "zov-cua-readonly-probe", "version": "1.1.0"},
+                "clientInfo": {"name": "zov-cua-readonly-probe", "version": "1.3.0"},
             },
         )
         await self.notify("notifications/initialized")

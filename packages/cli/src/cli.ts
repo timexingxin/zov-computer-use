@@ -84,15 +84,68 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 
     case "screenshot": {
       const adapter = createPlatformAdapter();
-      const outIdx = argv.indexOf("--output");
-      const outPath = outIdx !== -1 && argv[outIdx + 1] ? resolve(argv[outIdx + 1]) : null;
+      let outPath: string | null = null;
+      let windowId: number | undefined;
+      let displayId: number | undefined;
+      let nativeResolution = false;
 
-      const shot = await adapter.takeScreenshot();
+      const subArgs = argv.slice(1);
+      for (let i = 0; i < subArgs.length; i++) {
+        const flag = subArgs[i];
+        if ((flag === "--output" || flag === "-o") && subArgs[i + 1]) {
+          outPath = resolve(subArgs[++i]);
+        } else if (flag.startsWith("--output=")) {
+          outPath = resolve(flag.slice("--output=".length));
+        } else if (flag === "--window-id" && subArgs[i + 1]) {
+          const parsed = Number(subArgs[++i]);
+          if (!Number.isInteger(parsed) || parsed <= 0) {
+            console.error("[cua screenshot] --window-id must be a positive integer");
+            process.exit(1);
+          }
+          windowId = parsed;
+        } else if (flag.startsWith("--window-id=")) {
+          const parsed = Number(flag.slice("--window-id=".length));
+          if (!Number.isInteger(parsed) || parsed <= 0) {
+            console.error("[cua screenshot] --window-id must be a positive integer");
+            process.exit(1);
+          }
+          windowId = parsed;
+        } else if (flag === "--display-id" && subArgs[i + 1]) {
+          const parsed = Number(subArgs[++i]);
+          if (!Number.isInteger(parsed) || parsed <= 0) {
+            console.error("[cua screenshot] --display-id must be a positive integer");
+            process.exit(1);
+          }
+          displayId = parsed;
+        } else if (flag.startsWith("--display-id=")) {
+          const parsed = Number(flag.slice("--display-id=".length));
+          if (!Number.isInteger(parsed) || parsed <= 0) {
+            console.error("[cua screenshot] --display-id must be a positive integer");
+            process.exit(1);
+          }
+          displayId = parsed;
+        } else if (flag === "--native-resolution") {
+          nativeResolution = true;
+        } else {
+          console.error(`[cua screenshot] Unknown or incomplete option: ${flag}`);
+          process.exit(1);
+        }
+      }
+
+      const shot = await adapter.takeScreenshot({
+        window_id: windowId,
+        display_id: displayId,
+        output_path: outPath ?? undefined,
+        native_resolution: nativeResolution,
+      });
       if (outPath) {
-        await writeFile(outPath, Buffer.from(shot.base64, "base64"));
+        if (!shot.output_path) {
+          await writeFile(outPath, Buffer.from(shot.base64, "base64"));
+        }
         console.log(`Screenshot saved to: ${outPath} (${shot.width}x${shot.height})`);
       } else {
-        console.log(JSON.stringify({ width: shot.width, height: shot.height, base64_length: shot.base64.length }));
+        const { base64, ...meta } = shot;
+        console.log(JSON.stringify({ ...meta, base64_length: base64.length }));
       }
       break;
     }
@@ -116,7 +169,8 @@ Usage:
   cua doctor [--json] [--require-real-gui] Run environment, permissions, and tool diagnostics
   cua mcp                                   Start the stdio Model Context Protocol (MCP) server
   cua list-apps                             List running desktop applications
-  cua screenshot [--output file]            Take a diagnostic desktop screenshot
+  cua screenshot [--output file] [--window-id id] [--display-id id] [--native-resolution]
+                                            Take a diagnostic desktop or window screenshot
   cua version                               Print version info
   cua help                                  Show this help message
 `);

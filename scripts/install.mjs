@@ -361,6 +361,18 @@ function main() {
         const existingSkillMd = join(destSkill, "SKILL.md");
         const templateDir = join(rootDir, "skills", skillName);
         if (opts.preserveSkills && existsSync(existingSkillMd)) {
+          if (skillName === "zov-computer-use") {
+            const tplProbe = join(templateDir, "scripts", "rpc_probe.py");
+            const dstScriptsDir = join(destSkill, "scripts");
+            const dstProbe = join(dstScriptsDir, "rpc_probe.py");
+            if (existsSync(tplProbe)) {
+              mkdirSync(dstScriptsDir, { recursive: true });
+              copyFileSync(tplProbe, dstProbe);
+              if (process.platform !== "win32") {
+                chmodSync(dstProbe, 0o755);
+              }
+            }
+          }
           console.log(`[2/3] Preserved customized skill -> ${existingSkillMd}`);
           continue;
         }

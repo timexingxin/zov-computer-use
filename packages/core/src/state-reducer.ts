@@ -63,9 +63,32 @@ export function toCompactElement(elem: UIElement): CompactUIElement {
   return compact;
 }
 
+const LABEL_ABSORBING_ROLES = new Set([
+  "button",
+  "link",
+  "tab",
+  "menuitem",
+  "checkbox",
+  "radiobutton",
+  "popupbutton",
+]);
+
+function isPlainLeafStaticText(node: UIElement): boolean {
+  if ((node.role || "").toLowerCase() !== "statictext") return false;
+  if ((node.capabilities && node.capabilities.length > 0) || (node.actions && node.actions.length > 0)) {
+    return false;
+  }
+  if (node.children && node.children.length > 0) return false;
+  const name = (node.name || "").trim();
+  const val = (node.value || "").trim();
+  if (val.length > 0 && val.toLowerCase() !== name.toLowerCase()) return false;
+  return true;
+}
+
 /**
  * Flattens an element tree into a linear list of actionable compact elements.
- * Filters out purely decorative / non-interactive containers to maximize token efficiency.
+ * Filters out purely decorative / non-interactive containers and folds redundant
+ * child statictext labels already absorbed by interactive parents.
  */
 export function flattenAndFilterTree(
   elements: UIElement[],
@@ -74,11 +97,12 @@ export function flattenAndFilterTree(
   const result: CompactUIElement[] = [];
 
   function walk(node: UIElement) {
+    const roleLower = (node.role || "").toLowerCase();
     const isInteractive =
       node.capabilities.length > 0 ||
       node.actions.length > 0 ||
       ["button", "textfield", "link", "checkbox", "radiobutton", "menuitem", "tab", "cell"].includes(
-        node.role.toLowerCase()
+        roleLower
       );
     const hasReadableText =
       node.name.trim().length > 0 || (node.value !== undefined && node.value.trim().length > 0);
@@ -88,7 +112,31 @@ export function flattenAndFilterTree(
     }
 
     if (node.children && node.children.length > 0) {
+      const parentNameNorm = (node.name || "").trim().toLowerCase();
+      const canAbsorbLabel =
+        filterNonInteractive &&
+        parentNameNorm.length > 0 &&
+        (LABEL_ABSORBING_ROLES.has(roleLower) ||
+          node.capabilities.includes("pressable") ||
+          node.capabilities.includes("clickable"));
+
+      let allChildrenAbsorbedJoin = false;
+      if (canAbsorbLabel && node.children.every(isPlainLeafStaticText)) {
+        const joinedChildren = node.children
+          .map((c) => (c.name || "").trim())
+          .filter((s) => s.length > 0)
+          .join(" ")
+          .toLowerCase();
+        allChildrenAbsorbedJoin = joinedChildren === parentNameNorm;
+      }
+
       for (const child of node.children) {
+        if (canAbsorbLabel && isPlainLeafStaticText(child)) {
+          const childNameNorm = (child.name || "").trim().toLowerCase();
+          if (childNameNorm === parentNameNorm || allChildrenAbsorbedJoin) {
+            continue;
+          }
+        }
         walk(child);
       }
     }
@@ -125,6 +173,9 @@ export function reduceToCompactState(state: AppState): CompactAppState {
     element_count: compactElements.length,
     timestamp: state.timestamp,
     screenshot_base64: state.screenshot_base64,
+    ...(state.screenshot ? { screenshot: state.screenshot } : {}),
+    ...(state.screenshot_error ? { screenshot_error: state.screenshot_error } : {}),
+    ...(state.screenshot_error_code ? { screenshot_error_code: state.screenshot_error_code } : {}),
   };
 }
 

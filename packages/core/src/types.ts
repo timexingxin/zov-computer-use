@@ -25,6 +25,9 @@ export interface AppInfo {
   pid: number;
   name: string;
   bundle_id?: string;
+  bundle_name?: string;
+  executable_name?: string;
+  aliases?: string[];
   active: boolean;
   windows_count?: number;
 }
@@ -35,6 +38,7 @@ export interface WindowInfo {
   title: string;
   app_name: string;
   bundle_id?: string;
+  bundle_name?: string;
   bounds: Rectangle;
   is_minimized: boolean;
   is_focused: boolean;
@@ -43,6 +47,7 @@ export interface WindowInfo {
 export interface UIElement {
   index: number;
   handle: string;
+  window_id?: number;
   role: string;
   subrole?: string;
   identifier?: string;
@@ -70,6 +75,31 @@ export interface CompactUIElement {
   c: string[]; // capabilities
 }
 
+export interface ScreenshotOptions {
+  window_id?: number;
+  display_id?: number;
+  output_path?: string;
+  native_resolution?: boolean;
+}
+
+export interface ScreenshotResult {
+  base64: string;
+  width: number;
+  height: number;
+  scale_factor?: number;
+  native_scale_factor?: number;
+  point_width?: number;
+  point_height?: number;
+  bounds?: Rectangle;
+  window_bounds?: Rectangle;
+  captured_point_size?: { width: number; height: number };
+  composite_bounds_mismatch?: boolean;
+  bounds_warning?: string;
+  output_path?: string;
+}
+
+export type ScreenshotMetadata = Omit<ScreenshotResult, "base64">;
+
 export interface AppState {
   state_id: string;
   app: AppInfo;
@@ -78,6 +108,9 @@ export interface AppState {
   element_count: number;
   timestamp: number;
   screenshot_base64?: string;
+  screenshot?: ScreenshotMetadata;
+  screenshot_error?: string;
+  screenshot_error_code?: string;
 }
 
 export interface CompactAppState {
@@ -96,6 +129,9 @@ export interface CompactAppState {
   element_count: number;
   timestamp: number;
   screenshot_base64?: string;
+  screenshot?: ScreenshotMetadata;
+  screenshot_error?: string;
+  screenshot_error_code?: string;
 }
 
 export interface DiffAppState {
@@ -178,15 +214,11 @@ export interface PlatformAdapter {
   listApps(): Promise<AppInfo[]>;
   listWindows(appRef?: AppRef): Promise<WindowInfo[]>;
   getActiveWindow(): Promise<WindowInfo | null>;
-  getAppState(appRef: AppRef, options?: { detail?: "compact" | "full"; include_screenshot?: boolean }): Promise<AppState>;
-  takeScreenshot(options?: { window_id?: number; display_id?: number }): Promise<{
-    base64: string;
-    width: number;
-    height: number;
-    scale_factor?: number;
-    point_width?: number;
-    point_height?: number;
-  }>;
+  getAppState(
+    appRef: AppRef,
+    options?: { detail?: "compact" | "full"; include_screenshot?: boolean; native_resolution?: boolean }
+  ): Promise<AppState>;
+  takeScreenshot(options?: ScreenshotOptions): Promise<ScreenshotResult>;
   
   // App & Window Control
   launchApp(nameOrBundleId: string, activate?: boolean): Promise<AppInfo>;
@@ -205,6 +237,7 @@ export interface PlatformAdapter {
   scroll(options: ScrollOptions): Promise<ActionResult>;
   typeText(text: string, options?: TypeOptions, target?: Target): Promise<ActionResult>;
   pressKey(key: string, modifiers?: string[], options?: KeyOptions): Promise<ActionResult>;
+  holdKey?(key: string, durationMs?: number, modifiers?: string[], options?: KeyOptions): Promise<ActionResult>;
   hotkey(keys: string[], options?: KeyOptions): Promise<ActionResult>;
   setValue(target: Target, value: string): Promise<ActionResult>;
   performAction(target: Target, actionName: string): Promise<ActionResult>;

@@ -66,8 +66,8 @@ export class WindowNotFoundError extends ComputerUseError {
 }
 
 export class AppNotFoundError extends ComputerUseError {
-  constructor(appName: string) {
-    super(`Application not found or not running: ${appName}`, "app_not_found", true, false);
+  constructor(appName: string, actionSent = false) {
+    super(`Application not found or not running: ${appName}`, "app_not_found", true, actionSent);
     this.name = "AppNotFoundError";
   }
 }

@@ -6,6 +6,8 @@ import {
   type ClickOptions,
   type PermissionReport,
   type PlatformAdapter,
+  type ScreenshotOptions,
+  type ScreenshotResult,
   type ScrollOptions,
   type Target,
   type TypeOptions,
@@ -37,16 +39,12 @@ export class LinuxAdapter implements PlatformAdapter {
 
   async getAppState(
     _appRef: AppRef,
-    _options: { detail?: "compact" | "full"; include_screenshot?: boolean } = {}
+    _options: { detail?: "compact" | "full"; include_screenshot?: boolean; native_resolution?: boolean } = {}
   ): Promise<AppState> {
     throw new UnsupportedPlatformError("getAppState (AT-SPI2)", "linux");
   }
 
-  async takeScreenshot(_options?: { window_id?: number; display_id?: number }): Promise<{
-    base64: string;
-    width: number;
-    height: number;
-  }> {
+  async takeScreenshot(_options?: ScreenshotOptions): Promise<ScreenshotResult> {
     throw new UnsupportedPlatformError("takeScreenshot", "linux");
   }
 

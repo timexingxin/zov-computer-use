@@ -8,6 +8,8 @@ export interface ToolDefinition {
   };
 }
 
+const DEFAULT_ACTIVATE_ON_LAUNCH = process.platform === "win32";
+
 export const TOOLS_MANIFEST: ToolDefinition[] = [
   // --- Observation ---
   {
@@ -20,17 +22,18 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
   },
   {
     name: "list_windows",
-    description: "List available desktop windows. Optionally filter by application reference (name or PID).",
+    description: "List available desktop windows. Optionally filter by application reference (name, bundle_id, PID, or window_id).",
     inputSchema: {
       type: "object",
       properties: {
         app_ref: {
           type: "object",
-          description: "Optional application reference filter {pid?: number, name?: string}",
+          description: "Optional application reference filter {pid?: number, name?: string, bundle_id?: string, window_id?: number}",
           properties: {
             pid: { type: "number" },
             name: { type: "string" },
             bundle_id: { type: "string" },
+            window_id: { type: "number" },
           },
         },
       },
@@ -52,7 +55,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
       properties: {
         app_ref: {
           type: "object",
-          description: "Application to observe (by pid, name, or bundle_id)",
+          description: "Application to observe (by pid, name, bundle_id, or window_id)",
           properties: {
             pid: { type: "number" },
             name: { type: "string" },
@@ -65,12 +68,17 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
           type: "string",
           enum: ["compact", "diff", "full"],
           default: "compact",
-          description: "Tree detail level. 'compact' flattens and keeps token usage minimal.",
+          description: "Tree detail level. 'compact' flattens and deduplicates redundant labels to keep token usage minimal.",
         },
         include_screenshot: {
           type: "boolean",
           default: false,
-          description: "Set to true only when visual raster verification is strictly required.",
+          description: "Set to true only when visual raster verification is required; attaches native MCP ImageContent (image/png).",
+        },
+        native_resolution: {
+          type: "boolean",
+          default: false,
+          description: "When include_screenshot is true, preserve full physical Retina pixels instead of default 1x logical point scaling.",
         },
       },
       required: ["app_ref"],
@@ -78,12 +86,18 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
   },
   {
     name: "screenshot",
-    description: "Take a full desktop or window-scoped screenshot. Returns base64 PNG data and dimensions.",
+    description: "Take a full desktop, display, or shadow-free window screenshot. Returns native MCP ImageContent (image/png) scaled to 1x logical points by default (1px == 1pt) plus bounds metadata and optional output_path.",
     inputSchema: {
       type: "object",
       properties: {
-        window_id: { type: "number", description: "Optional specific window ID to capture" },
-        display_id: { type: "number", description: "Optional display index to capture" },
+        window_id: { type: "number", description: "Optional specific window ID to capture (shadow-free)" },
+        display_id: { type: "number", description: "Optional 1-based display index to capture" },
+        output_path: { type: "string", description: "Optional file path to save the captured PNG" },
+        native_resolution: {
+          type: "boolean",
+          default: false,
+          description: "Set true to keep physical Retina pixels instead of default 1x logical point scaling (1px == 1pt)",
+        },
       },
     },
   },
@@ -131,7 +145,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
   },
   {
     name: "left_click",
-    description: "Left-click a semantic element (preferred, background zero-focus AXPress first) or coordinate target.",
+    description: "Left-click a semantic element (preferred, background zero-focus AXPress/SkyLight first) or coordinate target.",
     inputSchema: {
       type: "object",
       properties: {
@@ -153,6 +167,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
       properties: {
         target: { type: "object" },
         app_ref: { type: "object" },
+        modifiers: { description: "Optional modifier chord string (e.g. 'cmd+shift') or array of modifier names" },
         strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
         return_state: { type: "string", enum: ["compact", "full", "none"] },
       },
@@ -167,6 +182,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
       properties: {
         target: { type: "object" },
         app_ref: { type: "object" },
+        modifiers: { description: "Optional modifier chord string (e.g. 'cmd+shift') or array of modifier names" },
         strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
         return_state: { type: "string", enum: ["compact", "full", "none"] },
       },
@@ -181,6 +197,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
       properties: {
         target: { type: "object" },
         app_ref: { type: "object" },
+        modifiers: { description: "Optional modifier chord string (e.g. 'cmd+shift') or array of modifier names" },
         strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
         return_state: { type: "string", enum: ["compact", "full", "none"] },
       },
@@ -195,6 +212,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
       properties: {
         target: { type: "object" },
         app_ref: { type: "object" },
+        modifiers: { description: "Optional modifier chord string (e.g. 'cmd+shift') or array of modifier names" },
         strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
         return_state: { type: "string", enum: ["compact", "full", "none"] },
       },
@@ -232,12 +250,13 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
       type: "object",
       properties: {
         deltaY: { type: "number", description: "Vertical scroll amount (positive down, negative up)" },
-        deltaX: { type: "number", description: "Horizontal scroll amount" },
+        deltaX: { type: "number", description: "Horizontal scroll amount (positive right, negative left)" },
         delta: { type: "number", description: "Legacy shorthand for vertical scroll deltaY" },
         direction: { type: "string", enum: ["up", "down", "left", "right"] },
         target: { type: "object", description: "Optional element or coordinate target" },
         app_ref: { type: "object", description: "Optional background application/window reference" },
         strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
+        return_state: { type: "string", enum: ["compact", "full", "none"] },
       },
     },
   },
@@ -328,7 +347,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
   },
   {
     name: "press_key",
-    description: "Press a keyboard key (e.g. Return, Escape, Tab, Backspace, Space, ArrowDown) with optional modifiers and background app_ref.",
+    description: "Press a keyboard key (e.g. Return, Escape, Tab, Backspace, Del, Space, ArrowDown, PgUp, F1..F20) with optional modifiers and background app_ref.",
     inputSchema: {
       type: "object",
       properties: {
@@ -348,7 +367,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
   },
   {
     name: "key",
-    description: "Press a key or chord (e.g. text='return', text='3', text='cmd+s') scoped to background app_ref (postToPid, zero focus steal) or foreground.",
+    description: "Press a key or chord (e.g. text='return', text='3', text='cmd+s') scoped to a background app_ref window (SkyLight background session on macOS, zero focus steal) or foreground.",
     inputSchema: {
       type: "object",
       properties: {
@@ -371,21 +390,25 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
         keys: { type: "array", items: { type: "string" } },
         app_ref: { type: "object" },
         strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
+        return_state: { type: "string", enum: ["compact", "full", "none"] },
       },
       required: ["keys"],
     },
   },
   {
     name: "hold_key",
-    description: "Press a keyboard key with optional modifiers and background app_ref.",
+    description: "Press and hold a keyboard key for a bounded duration (default 500ms, max 10000ms) with optional modifiers and background app_ref; automatically released on stop/exit.",
     inputSchema: {
       type: "object",
       properties: {
         key: { type: "string" },
         text: { type: "string" },
+        duration_ms: { type: "number", minimum: 0, maximum: 10000, default: 500 },
+        duration: { type: "number", minimum: 0, maximum: 10, description: "Optional duration in seconds (0..10)" },
         modifiers: { type: "array", items: { type: "string" } },
         app_ref: { type: "object" },
         strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
+        return_state: { type: "string", enum: ["compact", "full", "none"] },
       },
     },
   },
@@ -420,26 +443,34 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
   // --- Window & App Lifecycle ---
   {
     name: "launch_app",
-    description: "Launch or activate a desktop application by name or bundle identifier.",
+    description: "Launch a desktop application by name or bundle identifier (defaults to background launch without stealing focus on macOS).",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "App name or bundle ID (e.g. 'Calculator', 'com.apple.Notes')" },
-        activate: { type: "boolean", default: true },
+        name: { type: "string", description: "App name or bundle ID (e.g. 'Calculator', 'Finder', 'com.apple.Notes')" },
+        activate: {
+          type: "boolean",
+          default: DEFAULT_ACTIVATE_ON_LAUNCH,
+          description: "Bring application to foreground (default: false on macOS, true on Windows)",
+        },
       },
       required: ["name"],
     },
   },
   {
     name: "open_application",
-    description: "Launch or activate an application by name, bundle_id, or pid.",
+    description: "Launch or resolve an application by name, bundle_id, or pid (defaults to background launch without stealing focus on macOS).",
     inputSchema: {
       type: "object",
       properties: {
         name: { type: "string" },
         bundle_id: { type: "string" },
         pid: { type: "number" },
-        activate: { type: "boolean", default: true },
+        activate: {
+          type: "boolean",
+          default: DEFAULT_ACTIVATE_ON_LAUNCH,
+          description: "Bring application to foreground (default: false on macOS, true on Windows)",
+        },
       },
     },
   },
@@ -530,13 +561,15 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
   },
   {
     name: "click_element",
-    description: "Convenience tool to find and click an element by name in one operation.",
+    description: "Convenience tool to find and click an actionable element by name in one operation.",
     inputSchema: {
       type: "object",
       properties: {
         app_ref: { type: "object" },
         name: { type: "string" },
         role: { type: "string" },
+        strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
+        return_state: { type: "string", enum: ["compact", "full", "none"] },
       },
       required: ["app_ref", "name"],
     },
@@ -551,6 +584,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
         name: { type: "string" },
         role: { type: "string" },
         value: { type: "string" },
+        return_state: { type: "string", enum: ["compact", "full", "none"] },
       },
       required: ["app_ref", "name", "value"],
     },
@@ -563,6 +597,8 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
       properties: {
         target: { type: "object" },
         action: { type: "string" },
+        app_ref: { type: "object" },
+        return_state: { type: "string", enum: ["compact", "full", "none"] },
       },
       required: ["target", "action"],
     },

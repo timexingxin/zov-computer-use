@@ -22,10 +22,14 @@ namespace Zov.WindowsHelper
         public const long WS_EX_APPWINDOW = 0x00040000L;
         public const int DWMWA_CLOAKED = 14;
 
+        public const int SW_SHOWNORMAL = 1;
         public const int SW_MINIMIZE = 6;
         public const int SW_MAXIMIZE = 3;
         public const int SW_RESTORE = 9;
         public const int SW_SHOWNOACTIVATE = 4;
+
+        public const uint SEE_MASK_NOCLOSEPROCESS = 0x00000040;
+        public const uint SEE_MASK_FLAG_NO_UI = 0x00000400;
 
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOMOVE = 0x0002;
@@ -232,6 +236,35 @@ namespace Zov.WindowsHelper
         [DllImport("user32.dll")]
         public static extern IntPtr MonitorFromRect(ref RECT lprc, uint dwFlags);
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct SHELLEXECUTEINFO
+        {
+            public int cbSize;
+            public uint fMask;
+            public IntPtr hwnd;
+            public string lpVerb;
+            public string lpFile;
+            public string lpParameters;
+            public string lpDirectory;
+            public int nShow;
+            public IntPtr hInstApp;
+            public IntPtr lpIDList;
+            public string lpClass;
+            public IntPtr hkeyClass;
+            public uint dwHotKey;
+            public IntPtr hIconOrMonitor;
+            public IntPtr hProcess;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool ShellExecuteExW(ref SHELLEXECUTEINFO lpExecInfo);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern int GetProcessId(IntPtr Process);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
         [DllImport("shcore.dll")]
         public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
@@ -400,6 +433,13 @@ namespace Zov.WindowsHelper
         public static void Fail(string message, string code)
         {
             Console.Out.WriteLine("{\"error\":" + Escape(message) + ",\"code\":" + Escape(code) + "}");
+            Console.Out.Flush();
+            Environment.Exit(1);
+        }
+
+        public static void FailWithSent(string message, string code, bool actionSent)
+        {
+            Console.Out.WriteLine("{\"error\":" + Escape(message) + ",\"code\":" + Escape(code) + ",\"action_sent\":" + Bool(actionSent) + ",\"process_exited\":true}");
             Console.Out.Flush();
             Environment.Exit(1);
         }
@@ -621,11 +661,11 @@ namespace Zov.WindowsHelper
         {
             "--pid", "--window-id", "--display-id", "--max-depth", "--max-nodes",
             "--path", "--action", "--value", "--expected-role", "--expected-identifier",
-            "--expected-name", "--expected-bounds", "--out", "--target", "--activate",
+            "--expected-name", "--expected-bounds", "--expected-window-id", "--out", "--target", "--activate",
             "--op", "--x", "--y", "--to-x", "--to-y", "--from-x", "--from-y",
             "--width", "--height", "--button", "--count", "--modifiers",
             "--restore-cursor", "--require-pid", "--delta-x", "--delta-y",
-            "--text", "--key", "--repeat", "--parent-pid"
+            "--text", "--key", "--repeat", "--hold-ms", "--parent-pid"
         };
 
         private static Dictionary<string, string> _parsedOpts = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -947,6 +987,13 @@ namespace Zov.WindowsHelper
                     if (!caps.Contains("has_menu")) caps.Add("has_menu");
                 }
 
+                object scrObj;
+                if (el.TryGetCurrentPattern(ScrollPattern.Pattern, out scrObj) && scrObj != null)
+                {
+                    actions.Add("scroll");
+                    if (!caps.Contains("scrollable")) caps.Add("scrollable");
+                }
+
                 if (actions.Count == 0 && enabled && hasBounds)
                 {
                     if (role == "button" || role == "link" || role == "menuitem" || role == "tab" || role == "checkbox" || role == "radiobutton" || role == "cell" || role == "row")
@@ -996,6 +1043,10 @@ namespace Zov.WindowsHelper
 
             StringBuilder sb = new StringBuilder();
             sb.Append('{');
+            if (depth == 0 && path.Count > 0 && path[0] > 0)
+            {
+                sb.Append("\"window_id\":").Append(JsonOut.Num(path[0])).Append(',');
+            }
             sb.Append("\"index\":").Append(JsonOut.Num(myIndex)).Append(',');
             sb.Append("\"handle\":\"\",");
             sb.Append("\"role\":").Append(JsonOut.Escape(role)).Append(',');
@@ -1267,6 +1318,10 @@ namespace Zov.WindowsHelper
             if (lower == "pageup" || lower == "pgup") { mainVk = NativeMethods.VK_PRIOR; return; }
             if (lower == "pagedown" || lower == "pgdn") { mainVk = NativeMethods.VK_NEXT; return; }
             if (lower == "insert" || lower == "ins") { mainVk = NativeMethods.VK_INSERT; return; }
+            if (lower == "shift" || lower == "leftshift" || lower == "rightshift") { mainVk = NativeMethods.VK_SHIFT; return; }
+            if (lower == "ctrl" || lower == "control" || lower == "leftctrl" || lower == "rightctrl") { mainVk = NativeMethods.VK_CONTROL; return; }
+            if (lower == "alt" || lower == "option" || lower == "opt" || lower == "leftalt" || lower == "rightalt") { mainVk = NativeMethods.VK_MENU; return; }
+            if (lower == "cmd" || lower == "command" || lower == "meta" || lower == "super" || lower == "win" || lower == "windows") { mainVk = NativeMethods.VK_LWIN; return; }
 
             if (lower.StartsWith("f") && lower.Length >= 2 && lower.Length <= 3)
             {
@@ -1319,6 +1374,29 @@ namespace Zov.WindowsHelper
 
             mainVk = 0;
             JsonOut.Fail("Unsupported or unrecognized key: '" + rawKey + "'", "invalid_argument");
+        }
+
+        private static bool IsProcessAlive(int pid)
+        {
+            if (pid <= 0) return false;
+            try
+            {
+                Process p = Process.GetProcessById(pid);
+                return !p.HasExited;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void EnsureTargetAlive(int pid, bool actionSent)
+        {
+            if (pid <= 0) return;
+            if (!IsProcessAlive(pid))
+            {
+                JsonOut.FailWithSent("Target application process (pid=" + pid.ToString(CultureInfo.InvariantCulture) + ") exited before or during input dispatch", "app_not_found", actionSent);
+            }
         }
 
         [STAThread]
@@ -1490,23 +1568,21 @@ namespace Zov.WindowsHelper
                     appRec.WindowsCount = wins.Count;
 
                     List<string> rootElements = new List<string>();
-                    if (targetWin != null)
+                    List<WinRecord> inspectTargets = new List<WinRecord>();
+                    if (!string.IsNullOrEmpty(widArg) && targetWin != null)
                     {
-                        IntPtr hwnd = new IntPtr(targetWin.Id);
-                        AutomationElement winEl = null;
-                        try
+                        inspectTargets.Add(targetWin);
+                    }
+                    else
+                    {
+                        for (int wi = 0; wi < wins.Count; wi++)
                         {
-                            winEl = AutomationElement.FromHandle(hwnd);
+                            inspectTargets.Add(wins[wi]);
                         }
-                        catch (UnauthorizedAccessException)
-                        {
-                            JsonOut.Fail("Windows UIPI blocked inspection of elevated window", "permission_denied");
-                        }
-                        catch (Exception ex)
-                        {
-                            JsonOut.Fail("Failed to inspect window: " + ex.Message, "operation_failed");
-                        }
+                    }
 
+                    if (inspectTargets.Count > 0)
+                    {
                         InspectContext ctx = new InspectContext();
                         ctx.MaxDepth = maxDepth;
                         ctx.MaxNodes = maxNodes;
@@ -1514,12 +1590,39 @@ namespace Zov.WindowsHelper
                         ctx.Timer = Stopwatch.StartNew();
                         ctx.DeadlineMs = 9500;
 
-                        List<long> rootPath = new List<long>();
-                        rootPath.Add(targetWin.Id);
-                        string rootJson = InspectNodeJson(winEl, rootPath, 0, ctx);
-                        if (rootJson != null)
+                        for (int wi = 0; wi < inspectTargets.Count; wi++)
                         {
-                            rootElements.Add(rootJson);
+                            WinRecord curWin = inspectTargets[wi];
+                            IntPtr hwnd = new IntPtr(curWin.Id);
+                            AutomationElement winEl = null;
+                            try
+                            {
+                                winEl = AutomationElement.FromHandle(hwnd);
+                            }
+                            catch (UnauthorizedAccessException)
+                            {
+                                if (inspectTargets.Count == 1)
+                                {
+                                    JsonOut.Fail("Windows UIPI blocked inspection of elevated window", "permission_denied");
+                                }
+                                continue;
+                            }
+                            catch (Exception ex)
+                            {
+                                if (inspectTargets.Count == 1)
+                                {
+                                    JsonOut.Fail("Failed to inspect window: " + ex.Message, "operation_failed");
+                                }
+                                continue;
+                            }
+
+                            List<long> rootPath = new List<long>();
+                            rootPath.Add(curWin.Id);
+                            string rootJson = InspectNodeJson(winEl, rootPath, 0, ctx);
+                            if (rootJson != null)
+                            {
+                                rootElements.Add(rootJson);
+                            }
                         }
                     }
 
@@ -1554,12 +1657,23 @@ namespace Zov.WindowsHelper
                     string expId = GetArg(args, "--expected-identifier");
                     string expName = GetArg(args, "--expected-name");
                     string expBounds = GetArg(args, "--expected-bounds");
+                    string expWinIdStr = GetArg(args, "--expected-window-id");
                     string val = GetArg(args, "--value");
 
                     if (dryRun)
                     {
                         Console.Out.WriteLine("{\"ok\":true,\"dry_run\":true,\"action\":" + JsonOut.Escape(action) + "}");
                         return 0;
+                    }
+
+                    EnsureTargetAlive(pid, false);
+                    if (!string.IsNullOrEmpty(expWinIdStr))
+                    {
+                        long expWinId = ParsePositiveLong(expWinIdStr, "--expected-window-id");
+                        if (path.Count == 0 || path[0] != expWinId)
+                        {
+                            JsonOut.Fail("Target window mismatch on ax_path", "stale_handle");
+                        }
                     }
 
                     AutomationElement el = ResolveByPath(pid, path);
@@ -1704,6 +1818,27 @@ namespace Zov.WindowsHelper
                                 JsonOut.Fail("Element does not support SelectionItemPattern", "action_unavailable");
                             }
                         }
+                        else if (actLower == "scroll")
+                        {
+                            double dy = ParseCoord(GetArg(args, "--delta-y") ?? "0", "--delta-y");
+                            double dx = ParseCoord(GetArg(args, "--delta-x") ?? "0", "--delta-x");
+                            object pat;
+                            if (el.TryGetCurrentPattern(ScrollPattern.Pattern, out pat) && pat != null)
+                            {
+                                ScrollPattern sp = (ScrollPattern)pat;
+                                ScrollAmount vAmt = ScrollAmount.NoAmount;
+                                ScrollAmount hAmt = ScrollAmount.NoAmount;
+                                if (dy > 0.5) vAmt = Math.Abs(dy) >= 240 ? ScrollAmount.LargeIncrement : ScrollAmount.SmallIncrement;
+                                else if (dy < -0.5) vAmt = Math.Abs(dy) >= 240 ? ScrollAmount.LargeDecrement : ScrollAmount.SmallDecrement;
+                                if (dx > 0.5) hAmt = Math.Abs(dx) >= 240 ? ScrollAmount.LargeIncrement : ScrollAmount.SmallIncrement;
+                                else if (dx < -0.5) hAmt = Math.Abs(dx) >= 240 ? ScrollAmount.LargeDecrement : ScrollAmount.SmallDecrement;
+                                sp.Scroll(hAmt, vAmt);
+                            }
+                            else
+                            {
+                                JsonOut.Fail("Element does not support UIA ScrollPattern", "action_unavailable");
+                            }
+                        }
                         else
                         {
                             JsonOut.Fail("Unsupported UIA action: " + action, "invalid_argument");
@@ -1786,7 +1921,7 @@ namespace Zov.WindowsHelper
 
                         int ptW = (int)Math.Round(w / (scale > 0 ? scale : 1.0));
                         int ptH = (int)Math.Round(h / (scale > 0 ? scale : 1.0));
-                        Console.Out.WriteLine("{\"ok\":true,\"width\":" + JsonOut.Num(w) + ",\"height\":" + JsonOut.Num(h) + ",\"scale_factor\":" + JsonOut.NumD(scale) + ",\"point_width\":" + JsonOut.Num(ptW) + ",\"point_height\":" + JsonOut.Num(ptH) + "}");
+                        Console.Out.WriteLine("{\"ok\":true,\"width\":" + JsonOut.Num(w) + ",\"height\":" + JsonOut.Num(h) + ",\"scale_factor\":" + JsonOut.NumD(scale) + ",\"point_width\":" + JsonOut.Num(ptW) + ",\"point_height\":" + JsonOut.Num(ptH) + ",\"bounds\":" + JsonOut.BoundsObj(rc.Left, rc.Top, w, h) + "}");
                         return 0;
                     }
 
@@ -1818,7 +1953,7 @@ namespace Zov.WindowsHelper
                     }
                     int dPtW = (int)Math.Round(sb.Width / (dispScale > 0 ? dispScale : 1.0));
                     int dPtH = (int)Math.Round(sb.Height / (dispScale > 0 ? dispScale : 1.0));
-                    Console.Out.WriteLine("{\"ok\":true,\"width\":" + JsonOut.Num(sb.Width) + ",\"height\":" + JsonOut.Num(sb.Height) + ",\"scale_factor\":" + JsonOut.NumD(dispScale) + ",\"point_width\":" + JsonOut.Num(dPtW) + ",\"point_height\":" + JsonOut.Num(dPtH) + "}");
+                    Console.Out.WriteLine("{\"ok\":true,\"width\":" + JsonOut.Num(sb.Width) + ",\"height\":" + JsonOut.Num(sb.Height) + ",\"scale_factor\":" + JsonOut.NumD(dispScale) + ",\"point_width\":" + JsonOut.Num(dPtW) + ",\"point_height\":" + JsonOut.Num(dPtH) + ",\"bounds\":" + JsonOut.BoundsObj(sb.X, sb.Y, sb.Width, sb.Height) + "}");
                     return 0;
                 }
 
@@ -1837,20 +1972,37 @@ namespace Zov.WindowsHelper
                     }
                     if (dryRun)
                     {
-                        Console.Out.WriteLine("{\"ok\":true,\"dry_run\":true,\"target\":" + JsonOut.Escape(target) + "}");
+                        Console.Out.WriteLine("{\"ok\":true,\"dry_run\":true,\"target\":" + JsonOut.Escape(target) + ",\"show_cmd\":" + JsonOut.Num(activate ? NativeMethods.SW_SHOWNORMAL : NativeMethods.SW_SHOWNOACTIVATE) + "}");
                         return 0;
                     }
                     try
                     {
-                        ProcessStartInfo psi = new ProcessStartInfo();
-                        psi.FileName = target;
-                        psi.UseShellExecute = true;
-                        if (!activate)
+                        NativeMethods.SHELLEXECUTEINFO sei = new NativeMethods.SHELLEXECUTEINFO();
+                        sei.cbSize = Marshal.SizeOf(typeof(NativeMethods.SHELLEXECUTEINFO));
+                        sei.fMask = NativeMethods.SEE_MASK_NOCLOSEPROCESS | NativeMethods.SEE_MASK_FLAG_NO_UI;
+                        sei.lpVerb = "open";
+                        sei.lpFile = target;
+                        sei.nShow = activate ? NativeMethods.SW_SHOWNORMAL : NativeMethods.SW_SHOWNOACTIVATE;
+
+                        if (!NativeMethods.ShellExecuteExW(ref sei))
                         {
-                            psi.WindowStyle = ProcessWindowStyle.Minimized;
+                            int winErr = Marshal.GetLastWin32Error();
+                            JsonOut.Fail("Failed to launch '" + target + "' (Win32 err=" + winErr.ToString(CultureInfo.InvariantCulture) + ")", "app_not_found");
+                            return 1;
                         }
-                        Process p = Process.Start(psi);
-                        int launchedPid = (p != null) ? p.Id : 0;
+
+                        int launchedPid = 0;
+                        if (sei.hProcess != IntPtr.Zero)
+                        {
+                            try
+                            {
+                                launchedPid = NativeMethods.GetProcessId(sei.hProcess);
+                            }
+                            finally
+                            {
+                                NativeMethods.CloseHandle(sei.hProcess);
+                            }
+                        }
                         Console.Out.WriteLine("{\"ok\":true,\"pid\":" + JsonOut.Num(launchedPid) + "}");
                         return 0;
                     }
@@ -1991,6 +2143,7 @@ namespace Zov.WindowsHelper
 
                     if (reqPid > 0)
                     {
+                        EnsureTargetAlive(reqPid, false);
                         NativeMethods.POINT hitPt = new NativeMethods.POINT();
                         hitPt.X = x;
                         hitPt.Y = y;
@@ -2036,6 +2189,7 @@ namespace Zov.WindowsHelper
                     {
                         for (int c = 0; c < count; c++)
                         {
+                            if (reqPid > 0) EnsureTargetAlive(reqPid, c > 0);
                             DispatchInputs(new NativeMethods.INPUT[]
                             {
                                 MakeMouseInput(normX, normY, NativeMethods.MOUSEEVENTF_MOVE | NativeMethods.MOUSEEVENTF_ABSOLUTE | NativeMethods.MOUSEEVENTF_VIRTUALDESK | downFlag, 0),
@@ -2145,8 +2299,38 @@ namespace Zov.WindowsHelper
                     {
                         int dy = (int)Math.Round(ParseCoord(GetArg(args, "--delta-y") ?? "0", "--delta-y"));
                         int dx = (int)Math.Round(ParseCoord(GetArg(args, "--delta-x") ?? "0", "--delta-x"));
+                        string reqScrollPidStr = GetArg(args, "--require-pid") ?? GetArg(args, "--pid");
+                        int reqScrollPid = 0;
+                        if (!string.IsNullOrEmpty(reqScrollPidStr))
+                        {
+                            reqScrollPid = ParsePositiveInt(reqScrollPidStr, "--require-pid");
+                        }
                         if (!dryRun)
                         {
+                            if (reqScrollPid > 0)
+                            {
+                                EnsureTargetAlive(reqScrollPid, false);
+                                string sxStr = GetArg(args, "--x");
+                                string syStr = GetArg(args, "--y");
+                                if (sxStr != null && syStr != null)
+                                {
+                                    NativeMethods.POINT hitPt = new NativeMethods.POINT();
+                                    hitPt.X = (int)Math.Round(ParseCoord(sxStr, "--x"));
+                                    hitPt.Y = (int)Math.Round(ParseCoord(syStr, "--y"));
+                                    IntPtr hitHwnd = NativeMethods.WindowFromPoint(hitPt);
+                                    if (hitHwnd == IntPtr.Zero)
+                                    {
+                                        JsonOut.Fail("Scroll target point is offscreen or occluded", "foreground_required");
+                                    }
+                                    IntPtr rootHwnd = NativeMethods.GetAncestor(hitHwnd, NativeMethods.GA_ROOT);
+                                    uint hitPid = 0;
+                                    NativeMethods.GetWindowThreadProcessId(rootHwnd != IntPtr.Zero ? rootHwnd : hitHwnd, out hitPid);
+                                    if ((int)hitPid != reqScrollPid)
+                                    {
+                                        JsonOut.Fail("Scroll target point is occluded by pid=" + hitPid.ToString(CultureInfo.InvariantCulture) + " (expected pid=" + reqScrollPid.ToString(CultureInfo.InvariantCulture) + ")", "foreground_required");
+                                    }
+                                }
+                            }
                             if (dy != 0)
                             {
                                 // In Zov protocol, positive deltaY scrolls down; Win32 WHEEL_DELTA positive scrolls up
@@ -2173,25 +2357,74 @@ namespace Zov.WindowsHelper
 
                 case "type-unicode":
                 {
-                    string text = GetArg(args, "--text");
-                    if (text == null)
+                    string rawText = GetArg(args, "--text");
+                    if (rawText == null)
                     {
                         JsonOut.Fail("Missing --text", "invalid_argument");
+                    }
+                    string text = rawText.Replace("\r\n", "\n").Replace("\r", "\n");
+                    string targetPidStr = GetArg(args, "--pid") ?? GetArg(args, "--require-pid");
+                    int targetPid = 0;
+                    if (!string.IsNullOrEmpty(targetPidStr))
+                    {
+                        targetPid = ParsePositiveInt(targetPidStr, "--pid");
                     }
                     if (dryRun)
                     {
                         Console.Out.WriteLine("{\"ok\":true,\"dry_run\":true,\"length\":" + JsonOut.Num(text.Length) + "}");
                         return 0;
                     }
+                    EnsureTargetAlive(targetPid, false);
                     for (int i = 0; i < text.Length; i++)
                     {
-                        ushort unit = (ushort)text[i];
-                        DispatchInputs(new NativeMethods.INPUT[]
+                        if (targetPid > 0 && (i % 8 == 0))
                         {
-                            MakeUnicodeInput(unit, false),
-                            MakeUnicodeInput(unit, true)
-                        });
-                        if (i % 16 == 15) Thread.Sleep(2);
+                            EnsureTargetAlive(targetPid, i > 0);
+                        }
+                        char ch = text[i];
+                        if (ch == '\n')
+                        {
+                            DispatchInputs(new NativeMethods.INPUT[]
+                            {
+                                MakeVkInput(NativeMethods.VK_RETURN, false),
+                                MakeVkInput(NativeMethods.VK_RETURN, true)
+                            });
+                            Thread.Sleep(6);
+                            continue;
+                        }
+                        if (ch == '\t')
+                        {
+                            DispatchInputs(new NativeMethods.INPUT[]
+                            {
+                                MakeVkInput(NativeMethods.VK_TAB, false),
+                                MakeVkInput(NativeMethods.VK_TAB, true)
+                            });
+                            Thread.Sleep(4);
+                            continue;
+                        }
+                        if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                        {
+                            ushort hi = (ushort)ch;
+                            ushort lo = (ushort)text[i + 1];
+                            i++;
+                            DispatchInputs(new NativeMethods.INPUT[]
+                            {
+                                MakeUnicodeInput(hi, false),
+                                MakeUnicodeInput(hi, true),
+                                MakeUnicodeInput(lo, false),
+                                MakeUnicodeInput(lo, true)
+                            });
+                        }
+                        else
+                        {
+                            ushort unit = (ushort)ch;
+                            DispatchInputs(new NativeMethods.INPUT[]
+                            {
+                                MakeUnicodeInput(unit, false),
+                                MakeUnicodeInput(unit, true)
+                            });
+                        }
+                        if (i % 16 == 15) Thread.Sleep(4);
                     }
                     Console.Out.WriteLine("{\"ok\":true,\"length\":" + JsonOut.Num(text.Length) + "}");
                     return 0;
@@ -2200,6 +2433,11 @@ namespace Zov.WindowsHelper
                 case "key":
                 {
                     string rawKey = GetArg(args, "--key");
+                    string keyOp = GetArg(args, "--op") ?? "press";
+                    if (keyOp != "press" && keyOp != "down" && keyOp != "up")
+                    {
+                        JsonOut.Fail("Invalid --op for key: " + keyOp, "invalid_argument");
+                    }
                     List<string> modNames;
                     List<ushort> modVks = ParseModifiers(GetArg(args, "--modifiers"), out modNames);
                     int repeat = 1;
@@ -2209,6 +2447,21 @@ namespace Zov.WindowsHelper
                         repeat = ParsePositiveInt(repArg, "--repeat");
                         if (repeat > 100) JsonOut.Fail("repeat must be <= 100", "invalid_argument");
                     }
+                    int holdMs = 0;
+                    string holdArg = GetArg(args, "--hold-ms");
+                    if (!string.IsNullOrEmpty(holdArg))
+                    {
+                        if (!int.TryParse(holdArg, NumberStyles.Integer, CultureInfo.InvariantCulture, out holdMs) || holdMs < 0 || holdMs > 10000)
+                        {
+                            JsonOut.Fail("hold-ms must be between 0 and 10000", "invalid_argument");
+                        }
+                    }
+                    string targetPidStr = GetArg(args, "--pid") ?? GetArg(args, "--require-pid");
+                    int targetPid = 0;
+                    if (!string.IsNullOrEmpty(targetPidStr))
+                    {
+                        targetPid = ParsePositiveInt(targetPidStr, "--pid");
+                    }
 
                     ushort mainVk;
                     string resolvedKey;
@@ -2216,19 +2469,71 @@ namespace Zov.WindowsHelper
 
                     if (dryRun)
                     {
-                        Console.Out.WriteLine("{\"ok\":true,\"dry_run\":true,\"key\":" + JsonOut.Escape(resolvedKey) + ",\"modifiers\":" + JsonOut.StrArray(modNames) + ",\"repeat\":" + JsonOut.Num(repeat) + "}");
+                        Console.Out.WriteLine("{\"ok\":true,\"dry_run\":true,\"key\":" + JsonOut.Escape(resolvedKey) + ",\"modifiers\":" + JsonOut.StrArray(modNames) + ",\"repeat\":" + JsonOut.Num(repeat) + ",\"hold_ms\":" + JsonOut.Num(holdMs) + "}");
                         return 0;
                     }
 
-                    for (int r = 0; r < repeat; r++)
+                    EnsureTargetAlive(targetPid, false);
+
+                    if (keyOp == "down")
                     {
-                        List<NativeMethods.INPUT> seq = new List<NativeMethods.INPUT>();
-                        for (int m = 0; m < modVks.Count; m++) seq.Add(MakeVkInput(modVks[m], false));
-                        seq.Add(MakeVkInput(mainVk, false));
-                        seq.Add(MakeVkInput(mainVk, true));
-                        for (int m = modVks.Count - 1; m >= 0; m--) seq.Add(MakeVkInput(modVks[m], true));
-                        DispatchInputs(seq.ToArray());
-                        if (r + 1 < repeat) Thread.Sleep(15);
+                        List<NativeMethods.INPUT> downSeq = new List<NativeMethods.INPUT>();
+                        for (int m = 0; m < modVks.Count; m++) downSeq.Add(MakeVkInput(modVks[m], false));
+                        downSeq.Add(MakeVkInput(mainVk, false));
+                        DispatchInputs(downSeq.ToArray());
+                    }
+                    else if (keyOp == "up")
+                    {
+                        List<NativeMethods.INPUT> upSeq = new List<NativeMethods.INPUT>();
+                        upSeq.Add(MakeVkInput(mainVk, true));
+                        for (int m = modVks.Count - 1; m >= 0; m--) upSeq.Add(MakeVkInput(modVks[m], true));
+                        DispatchInputs(upSeq.ToArray());
+                    }
+                    else if (holdMs > 0)
+                    {
+                        List<NativeMethods.INPUT> downSeq = new List<NativeMethods.INPUT>();
+                        for (int m = 0; m < modVks.Count; m++) downSeq.Add(MakeVkInput(modVks[m], false));
+                        downSeq.Add(MakeVkInput(mainVk, false));
+                        DispatchInputs(downSeq.ToArray());
+                        try
+                        {
+                            int remaining = holdMs;
+                            while (remaining > 0)
+                            {
+                                if (targetPid > 0 && !IsProcessAlive(targetPid))
+                                {
+                                    List<NativeMethods.INPUT> relSeq = new List<NativeMethods.INPUT>();
+                                    relSeq.Add(MakeVkInput(mainVk, true));
+                                    for (int m = modVks.Count - 1; m >= 0; m--) relSeq.Add(MakeVkInput(modVks[m], true));
+                                    DispatchInputs(relSeq.ToArray());
+                                    JsonOut.FailWithSent("Target application process (pid=" + targetPid.ToString(CultureInfo.InvariantCulture) + ") exited while holding key", "app_not_found", true);
+                                }
+                                int sleepStep = Math.Min(25, remaining);
+                                Thread.Sleep(sleepStep);
+                                remaining -= sleepStep;
+                            }
+                        }
+                        finally
+                        {
+                            List<NativeMethods.INPUT> upSeq = new List<NativeMethods.INPUT>();
+                            upSeq.Add(MakeVkInput(mainVk, true));
+                            for (int m = modVks.Count - 1; m >= 0; m--) upSeq.Add(MakeVkInput(modVks[m], true));
+                            DispatchInputs(upSeq.ToArray());
+                        }
+                    }
+                    else
+                    {
+                        for (int r = 0; r < repeat; r++)
+                        {
+                            if (targetPid > 0) EnsureTargetAlive(targetPid, r > 0);
+                            List<NativeMethods.INPUT> seq = new List<NativeMethods.INPUT>();
+                            for (int m = 0; m < modVks.Count; m++) seq.Add(MakeVkInput(modVks[m], false));
+                            seq.Add(MakeVkInput(mainVk, false));
+                            seq.Add(MakeVkInput(mainVk, true));
+                            for (int m = modVks.Count - 1; m >= 0; m--) seq.Add(MakeVkInput(modVks[m], true));
+                            DispatchInputs(seq.ToArray());
+                            if (r + 1 < repeat) Thread.Sleep(r % 10 == 9 ? 25 : 15);
+                        }
                     }
 
                     Console.Out.WriteLine("{\"ok\":true,\"key\":" + JsonOut.Escape(resolvedKey) + ",\"modifiers\":" + JsonOut.StrArray(modNames) + ",\"repeat\":" + JsonOut.Num(repeat) + "}");

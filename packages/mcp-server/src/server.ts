@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import {
+  type AppRef,
   type AppState,
+  type CompactUIElement,
   type PlatformAdapter,
   AmbiguousElementError,
   AppNotFoundError,
@@ -38,6 +40,42 @@ const PLATFORM_AGNOSTIC_TOOLS = new Set([
   "request_access",
 ]);
 
+const ALLOWED_APP_REF_KEYS = new Set(["pid", "name", "bundle_id", "window_id"]);
+const ALLOWED_COORD_TARGET_KEYS = new Set(["type", "x", "y", "frame_id"]);
+const ALLOWED_ELEMENT_TARGET_KEYS = new Set(["type", "state_id", "index", "handle", "name", "role"]);
+
+const CLICKABLE_COMPACT_ROLES = new Set([
+  "button",
+  "link",
+  "menuitem",
+  "tab",
+  "checkbox",
+  "radiobutton",
+  "popupbutton",
+  "cell",
+  "row",
+]);
+
+const EDITABLE_COMPACT_ROLES = new Set([
+  "textfield",
+  "textarea",
+  "combobox",
+  "searchfield",
+  "securetextfield",
+]);
+
+export type McpContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+
+interface McpRichResponse {
+  __mcpContentBlocks: McpContentBlock[];
+}
+
+function isMcpRichResponse(val: unknown): val is McpRichResponse {
+  return Boolean(val && typeof val === "object" && Array.isArray((val as McpRichResponse).__mcpContentBlocks));
+}
+
 function readServerVersion(): string {
   try {
     const raw = readFileSync(new URL("../package.json", import.meta.url), "utf-8");
@@ -58,6 +96,14 @@ function sanitizeState(rawState: AppState): AppState {
   };
 }
 
+function stripBase64FromState(state: AppState): { cleanState: AppState; screenshotBase64?: string } {
+  const { screenshot_base64, ...rest } = state;
+  return {
+    cleanState: rest,
+    screenshotBase64: typeof screenshot_base64 === "string" && screenshot_base64.length > 0 ? screenshot_base64 : undefined,
+  };
+}
+
 function validateTargetObject(target: any, toolName: string): void {
   if (!target || typeof target !== "object" || Array.isArray(target)) {
     throw new InvalidArgumentError(`${toolName}: 'target' must be an object`);
@@ -66,6 +112,13 @@ function validateTargetObject(target: any, toolName: string): void {
     throw new InvalidArgumentError(`${toolName}: target.type must be 'element' or 'coordinate'`);
   }
   if (target.type === "coordinate") {
+    for (const k of Object.keys(target)) {
+      if (!ALLOWED_COORD_TARGET_KEYS.has(k)) {
+        throw new InvalidArgumentError(
+          `${toolName}: unknown coordinate target field '${k}' (allowed: type, x, y, frame_id)`
+        );
+      }
+    }
     if (
       typeof target.x !== "number" ||
       typeof target.y !== "number" ||
@@ -76,12 +129,28 @@ function validateTargetObject(target: any, toolName: string): void {
     ) {
       throw new InvalidArgumentError(`${toolName}: coordinate target requires finite x and y within [-100000, 100000]`);
     }
+    if (target.frame_id !== undefined && typeof target.frame_id !== "string") {
+      throw new InvalidArgumentError(`${toolName}: coordinate target 'frame_id' must be a string`);
+    }
   } else {
+    for (const k of Object.keys(target)) {
+      if (!ALLOWED_ELEMENT_TARGET_KEYS.has(k)) {
+        throw new InvalidArgumentError(
+          `${toolName}: unknown element target field '${k}' (allowed: type, state_id, index, handle, name, role)`
+        );
+      }
+    }
+    if (target.state_id !== undefined && (typeof target.state_id !== "string" || target.state_id.trim().length === 0)) {
+      throw new InvalidArgumentError(`${toolName}: element target.state_id must be a non-empty string`);
+    }
     const hasIndex = target.index !== undefined;
     const hasHandle = typeof target.handle === "string" && target.handle.length > 0;
     const hasName = typeof target.name === "string" && target.name.length > 0;
     if (hasIndex && (!Number.isInteger(target.index) || target.index < 0)) {
       throw new InvalidArgumentError(`${toolName}: element target.index must be a non-negative integer`);
+    }
+    if (target.handle !== undefined && typeof target.handle !== "string") {
+      throw new InvalidArgumentError(`${toolName}: element target.handle must be a string`);
     }
     if (!hasIndex && !hasHandle && !hasName) {
       throw new InvalidArgumentError(`${toolName}: element target requires 'index' or 'handle'`);
@@ -114,28 +183,71 @@ function validateModifierTokens(tokens: unknown[], toolName: string): void {
   }
 }
 
+function normalizeModifiersInput(modsRaw: unknown, toolName: string): string[] | undefined {
+  if (modsRaw === undefined || modsRaw === null) return undefined;
+  if (Array.isArray(modsRaw)) {
+    validateModifierTokens(modsRaw, toolName);
+    return modsRaw.map((m) => String(m).trim().toLowerCase());
+  }
+  if (typeof modsRaw === "string") {
+    const trimmed = modsRaw.trim();
+    if (!trimmed) return undefined;
+    const parts = trimmed.split("+").map((s) => s.trim());
+    if (parts.some((p) => p.length === 0)) {
+      throw new InvalidArgumentError(`${toolName}: malformed modifier chord '${modsRaw}'`);
+    }
+    validateModifierTokens(parts, toolName);
+    return parts.map((p) => p.toLowerCase());
+  }
+  throw new InvalidArgumentError(`${toolName}: 'modifiers' must be an array of strings or chord string`);
+}
+
 function validateAppRefObject(appRef: Record<string, any>, toolName: string): void {
+  for (const k of Object.keys(appRef)) {
+    if (!ALLOWED_APP_REF_KEYS.has(k)) {
+      throw new InvalidArgumentError(
+        `${toolName}: unknown app_ref field '${k}' (allowed: pid, name, bundle_id, window_id)`
+      );
+    }
+  }
   if (appRef.pid !== undefined && (!Number.isInteger(appRef.pid) || appRef.pid <= 0)) {
     throw new InvalidArgumentError(`${toolName}: 'app_ref.pid' must be a positive integer`);
   }
   if (appRef.window_id !== undefined && (!Number.isInteger(appRef.window_id) || appRef.window_id <= 0)) {
     throw new InvalidArgumentError(`${toolName}: 'app_ref.window_id' must be a positive integer`);
   }
-  if (appRef.name !== undefined && typeof appRef.name !== "string") {
-    throw new InvalidArgumentError(`${toolDefName(toolName)}: 'app_ref.name' must be a string`);
+  if (appRef.name !== undefined && (typeof appRef.name !== "string" || appRef.name.trim().length === 0)) {
+    throw new InvalidArgumentError(`${toolName}: 'app_ref.name' must be a non-empty string`);
   }
-  if (appRef.bundle_id !== undefined && typeof appRef.bundle_id !== "string") {
-    throw new InvalidArgumentError(`${toolDefName(toolName)}: 'app_ref.bundle_id' must be a string`);
+  if (appRef.bundle_id !== undefined && (typeof appRef.bundle_id !== "string" || appRef.bundle_id.trim().length === 0)) {
+    throw new InvalidArgumentError(`${toolName}: 'app_ref.bundle_id' must be a non-empty string`);
   }
-}
-
-function toolDefName(n: string): string {
-  return n;
+  if (
+    toolName !== "list_windows" &&
+    appRef.pid === undefined &&
+    appRef.name === undefined &&
+    appRef.bundle_id === undefined &&
+    appRef.window_id === undefined
+  ) {
+    throw new InvalidArgumentError(
+      `${toolName}: 'app_ref' must specify at least one of 'pid', 'name', 'bundle_id', or 'window_id'`
+    );
+  }
 }
 
 function validateToolArgs(toolDef: ToolDefinition, args: Record<string, any>): void {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     throw new InvalidArgumentError(`${toolDef.name}: arguments must be a JSON object`);
+  }
+
+  const props = toolDef.inputSchema.properties || {};
+  for (const argKey of Object.keys(args)) {
+    if (!Object.prototype.hasOwnProperty.call(props, argKey)) {
+      const allowedList = Object.keys(props);
+      throw new InvalidArgumentError(
+        `${toolDef.name}: unknown argument '${argKey}'${allowedList.length ? ` (allowed: ${allowedList.join(", ")})` : " (tool accepts no arguments)"}`
+      );
+    }
   }
 
   const required = toolDef.inputSchema.required || [];
@@ -145,7 +257,6 @@ function validateToolArgs(toolDef: ToolDefinition, args: Record<string, any>): v
     }
   }
 
-  const props = toolDef.inputSchema.properties || {};
   for (const [key, propRaw] of Object.entries(props)) {
     const val = args[key];
     if (val === undefined) continue;
@@ -199,16 +310,7 @@ function validateToolArgs(toolDef: ToolDefinition, args: Record<string, any>): v
   }
 
   if (args.modifiers !== undefined) {
-    if (Array.isArray(args.modifiers)) {
-      validateModifierTokens(args.modifiers, toolDef.name);
-    } else if (typeof args.modifiers === "string") {
-      if (args.modifiers.trim().length > 0) {
-        const parts = args.modifiers.split("+");
-        validateModifierTokens(parts, toolDef.name);
-      }
-    } else {
-      throw new InvalidArgumentError(`${toolDef.name}: 'modifiers' must be an array of strings or chord string`);
-    }
+    normalizeModifiersInput(args.modifiers, toolDef.name);
   }
 
   if (args.clickCount !== undefined && !Number.isInteger(args.clickCount)) {
@@ -220,8 +322,14 @@ function validateToolArgs(toolDef: ToolDefinition, args: Record<string, any>): v
   if (args.window_id !== undefined && (!Number.isInteger(args.window_id) || args.window_id <= 0)) {
     throw new InvalidArgumentError(`${toolDef.name}: 'window_id' must be a positive integer`);
   }
+  if (args.display_id !== undefined && (!Number.isInteger(args.display_id) || args.display_id < 1)) {
+    throw new InvalidArgumentError(`${toolDef.name}: 'display_id' must be a positive integer`);
+  }
   if (args.pid !== undefined && (!Number.isInteger(args.pid) || args.pid <= 0)) {
     throw new InvalidArgumentError(`${toolDef.name}: 'pid' must be a positive integer`);
+  }
+  if (args.output_path !== undefined && args.output_path.trim().length === 0) {
+    throw new InvalidArgumentError(`${toolDef.name}: 'output_path' must be a non-empty string`);
   }
   if (args.app_ref !== undefined) {
     validateAppRefObject(args.app_ref, toolDef.name);
@@ -272,6 +380,41 @@ function validateToolArgs(toolDef: ToolDefinition, args: Record<string, any>): v
   }
 }
 
+function disambiguateCompactMatches(
+  matches: CompactUIElement[],
+  searchedName: string,
+  explicitRole: string | undefined,
+  mode: "clickable" | "editable" | "any"
+): CompactUIElement[] {
+  if (matches.length <= 1) return matches;
+  let narrowed = matches;
+
+  if (!explicitRole) {
+    if (mode === "clickable") {
+      const clickable = narrowed.filter(
+        (e) =>
+          e.c.includes("pressable") ||
+          e.c.includes("clickable") ||
+          CLICKABLE_COMPACT_ROLES.has(e.r.toLowerCase())
+      );
+      if (clickable.length > 0) narrowed = clickable;
+    } else if (mode === "editable") {
+      const editable = narrowed.filter(
+        (e) => e.c.includes("editable") || EDITABLE_COMPACT_ROLES.has(e.r.toLowerCase())
+      );
+      if (editable.length > 0) narrowed = editable;
+    }
+  }
+
+  if (narrowed.length > 1) {
+    const targetExact = searchedName.trim().toLowerCase();
+    const exact = narrowed.filter((e) => e.n.trim().toLowerCase() === targetExact);
+    if (exact.length > 0) narrowed = exact;
+  }
+
+  return narrowed;
+}
+
 export function createPlatformAdapter(): PlatformAdapter {
   switch (process.platform) {
     case "darwin":
@@ -288,14 +431,14 @@ export function createPlatformAdapter(): PlatformAdapter {
 export class MCPServer {
   private adapter: PlatformAdapter;
   private lastStateMap = new Map<string, AppState>();
-  private stateIdToAppRef = new Map<string, any>();
+  private stateIdToAppRef = new Map<string, AppRef>();
   private isControlHalted = false;
 
   constructor(adapter?: PlatformAdapter) {
     this.adapter = adapter || createPlatformAdapter();
   }
 
-  private rememberStateMapping(stateId: string, appRef: any): void {
+  private rememberStateMapping(stateId: string, appRef: AppRef): void {
     if (this.stateIdToAppRef.has(stateId)) {
       this.stateIdToAppRef.delete(stateId);
     }
@@ -307,20 +450,59 @@ export class MCPServer {
     }
   }
 
-  private resolveRefForStateId(stateId: string | undefined, explicitRef?: any): any {
+  private recordObservedState(
+    rawState: AppState,
+    requestedRef?: AppRef
+  ): {
+    cleanState: AppState;
+    screenshotBase64?: string;
+    prevState?: AppState;
+    canonicalRef: AppRef;
+  } {
+    const safeState = sanitizeState(rawState);
+    const { cleanState, screenshotBase64 } = stripBase64FromState(safeState);
+
+    const resolvedWinId = requestedRef?.window_id ?? cleanState.active_window?.id;
+    const canonicalRef: AppRef = {
+      pid: cleanState.app.pid,
+      name: cleanState.app.name,
+      ...(cleanState.app.bundle_id ? { bundle_id: cleanState.app.bundle_id } : {}),
+      ...(resolvedWinId ? { window_id: resolvedWinId } : {}),
+    };
+
+    // Key diff baseline deterministically by resolved pid + window scope (never raw name vs pid mismatch, and never retaining base64!)
+    const appKey = `${cleanState.app.pid}:${resolvedWinId ?? "all"}`;
+    const prevState = this.lastStateMap.get(appKey);
+    if (this.lastStateMap.has(appKey)) this.lastStateMap.delete(appKey);
+    this.lastStateMap.set(appKey, cleanState);
+    while (this.lastStateMap.size > MAX_RETAINED_STATES) {
+      const oldestAppKey = this.lastStateMap.keys().next().value;
+      if (oldestAppKey === undefined) break;
+      this.lastStateMap.delete(oldestAppKey);
+    }
+
+    if (cleanState.state_id) {
+      this.rememberStateMapping(cleanState.state_id, canonicalRef);
+    }
+
+    return { cleanState, screenshotBase64, prevState, canonicalRef };
+  }
+
+  private resolveRefForStateId(stateId: string | undefined, explicitRef?: AppRef): AppRef | undefined {
+    if (explicitRef) return explicitRef;
     if (stateId) {
       const mapped = this.stateIdToAppRef.get(stateId);
       if (mapped) return mapped;
       const adapterRef = (this.adapter as any).activeStates?.get?.(stateId)?.appRef;
       if (adapterRef) return adapterRef;
     }
-    return explicitRef;
+    return undefined;
   }
 
   private async attachPostActionState(
     receipt: Record<string, any>,
     returnState: string | undefined,
-    ref: any
+    ref: AppRef | undefined
   ): Promise<Record<string, any>> {
     if ((returnState !== "compact" && returnState !== "full") || !ref) {
       return receipt;
@@ -328,13 +510,10 @@ export class MCPServer {
     const freshRaw = await this.adapter.getAppState(ref, {
       detail: returnState === "full" ? "full" : "compact",
     });
-    const safeState = sanitizeState(freshRaw);
-    if (safeState.state_id) {
-      this.rememberStateMapping(safeState.state_id, ref);
-    }
+    const { cleanState } = this.recordObservedState(freshRaw, ref);
     return returnState === "full"
-      ? { ...receipt, state: safeState }
-      : { ...receipt, compact_state: reduceToCompactState(safeState) };
+      ? { ...receipt, state: cleanState }
+      : { ...receipt, compact_state: reduceToCompactState(cleanState) };
   }
 
   getAdapter(): PlatformAdapter {
@@ -365,6 +544,9 @@ export class MCPServer {
 
     try {
       const result = await this.dispatchTool(name, args);
+      if (isMcpRichResponse(result)) {
+        return { content: result.__mcpContentBlocks };
+      }
       return {
         content: [
           {
@@ -440,35 +622,63 @@ export class MCPServer {
         const rawState = await this.adapter.getAppState(args.app_ref, {
           detail: detail === "full" ? "full" : "compact",
           include_screenshot: args.include_screenshot,
+          native_resolution: args.native_resolution,
         });
-        const state = sanitizeState(rawState);
+        const { cleanState, screenshotBase64, prevState } = this.recordObservedState(rawState, args.app_ref);
 
-        const appKey = args.app_ref?.name || String(args.app_ref?.pid || "default");
-        const prevState = this.lastStateMap.get(appKey);
-        if (this.lastStateMap.has(appKey)) this.lastStateMap.delete(appKey);
-        this.lastStateMap.set(appKey, state);
-        while (this.lastStateMap.size > MAX_RETAINED_STATES) {
-          const oldestAppKey = this.lastStateMap.keys().next().value;
-          if (oldestAppKey === undefined) break;
-          this.lastStateMap.delete(oldestAppKey);
-        }
-        if (state?.state_id && args.app_ref) {
-          this.rememberStateMapping(state.state_id, args.app_ref);
-        }
-
+        let payload: any;
         if (detail === "compact") {
-          return reduceToCompactState(state);
+          payload = reduceToCompactState(cleanState);
         } else if (detail === "diff") {
           if (prevState) {
-            return computeStateDiff(prevState, state);
+            payload = computeStateDiff(prevState, cleanState);
+          } else {
+            payload = { ...reduceToCompactState(cleanState), diff_baseline_missing: true };
           }
-          return { ...reduceToCompactState(state), diff_baseline_missing: true };
+        } else {
+          payload = cleanState;
         }
-        return state;
+
+        if (screenshotBase64) {
+          return {
+            __mcpContentBlocks: [
+              { type: "text", text: JSON.stringify(payload, null, 2) },
+              { type: "image", data: screenshotBase64, mimeType: "image/png" },
+            ],
+          } satisfies McpRichResponse;
+        }
+        return payload;
       }
 
-      case "screenshot":
-        return await this.adapter.takeScreenshot(args);
+      case "screenshot": {
+        const shot = await this.adapter.takeScreenshot({
+          window_id: args.window_id,
+          display_id: args.display_id,
+          output_path: args.output_path,
+          native_resolution: args.native_resolution,
+        });
+        const { base64, ...meta } = shot;
+        const blocks: McpContentBlock[] = [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                ok: true,
+                mimeType: "image/png",
+                ...meta,
+              },
+              null,
+              2
+            ),
+          },
+          {
+            type: "image",
+            data: base64,
+            mimeType: "image/png",
+          },
+        ];
+        return { __mcpContentBlocks: blocks } satisfies McpRichResponse;
+      }
 
       case "get_screen_info":
       case "list_displays":
@@ -480,12 +690,7 @@ export class MCPServer {
       // --- Pointer ---
       case "click":
       case "left_click": {
-        const modsRaw = args.modifiers;
-        const parsedMods = Array.isArray(modsRaw)
-          ? modsRaw
-          : typeof modsRaw === "string" && modsRaw.trim()
-            ? modsRaw.split("+").map((s: string) => s.trim())
-            : undefined;
+        const parsedMods = normalizeModifiersInput(args.modifiers, name);
         const clickReceipt = await this.adapter.click(args.target, {
           clickCount: args.clickCount ?? 1,
           button: args.button || "left",
@@ -498,7 +703,12 @@ export class MCPServer {
       }
 
       case "double_click": {
-        const receipt = await this.adapter.doubleClick(args.target, { ...args, appRef: args.app_ref });
+        const parsedMods = normalizeModifiersInput(args.modifiers, name);
+        const receipt = await this.adapter.doubleClick(args.target, {
+          strategy: args.strategy,
+          modifiers: parsedMods,
+          appRef: args.app_ref,
+        });
         return await this.attachPostActionState(
           receipt,
           args.return_state,
@@ -507,7 +717,13 @@ export class MCPServer {
       }
 
       case "triple_click": {
-        const receipt = await this.adapter.click(args.target, { ...args, clickCount: 3, appRef: args.app_ref });
+        const parsedMods = normalizeModifiersInput(args.modifiers, name);
+        const receipt = await this.adapter.click(args.target, {
+          clickCount: 3,
+          strategy: args.strategy,
+          modifiers: parsedMods,
+          appRef: args.app_ref,
+        });
         return await this.attachPostActionState(
           receipt,
           args.return_state,
@@ -516,7 +732,12 @@ export class MCPServer {
       }
 
       case "right_click": {
-        const receipt = await this.adapter.rightClick(args.target, { ...args, appRef: args.app_ref });
+        const parsedMods = normalizeModifiersInput(args.modifiers, name);
+        const receipt = await this.adapter.rightClick(args.target, {
+          strategy: args.strategy,
+          modifiers: parsedMods,
+          appRef: args.app_ref,
+        });
         return await this.attachPostActionState(
           receipt,
           args.return_state,
@@ -525,7 +746,13 @@ export class MCPServer {
       }
 
       case "middle_click": {
-        const receipt = await this.adapter.click(args.target, { ...args, button: "middle", appRef: args.app_ref });
+        const parsedMods = normalizeModifiersInput(args.modifiers, name);
+        const receipt = await this.adapter.click(args.target, {
+          button: "middle",
+          strategy: args.strategy,
+          modifiers: parsedMods,
+          appRef: args.app_ref,
+        });
         return await this.attachPostActionState(
           receipt,
           args.return_state,
@@ -537,8 +764,19 @@ export class MCPServer {
       case "mouse_move":
         return await this.adapter.movePointer(args.x, args.y);
 
-      case "scroll":
-        return await this.adapter.scroll({ ...args, appRef: args.app_ref });
+      case "scroll": {
+        const scrollReceipt = await this.adapter.scroll({
+          deltaY: args.deltaY,
+          deltaX: args.deltaX,
+          delta: args.delta,
+          direction: args.direction,
+          target: args.target,
+          appRef: args.app_ref,
+          strategy: args.strategy,
+        });
+        const ref = this.resolveRefForStateId(args.target?.state_id, args.app_ref);
+        return await this.attachPostActionState(scrollReceipt, args.return_state, ref);
+      }
 
       case "left_click_drag":
         if (this.adapter.drag) {
@@ -586,18 +824,32 @@ export class MCPServer {
         return await this.attachPostActionState(keyReceipt, args.return_state, args.app_ref);
       }
 
-      case "hotkey":
-        return await this.adapter.hotkey(args.keys || [], {
+      case "hotkey": {
+        const hkReceipt = await this.adapter.hotkey(args.keys || [], {
           appRef: args.app_ref,
           strategy: args.strategy,
         });
+        return await this.attachPostActionState(hkReceipt, args.return_state, args.app_ref);
+      }
 
       case "hold_key": {
         const holdKeyInput = args.key ?? args.text;
-        return await this.adapter.pressKey(holdKeyInput, args.modifiers, {
-          appRef: args.app_ref,
-          strategy: args.strategy,
-        });
+        const durationMs =
+          args.duration_ms !== undefined
+            ? args.duration_ms
+            : args.duration !== undefined
+              ? Math.round(args.duration * 1000)
+              : 500;
+        const holdReceipt = this.adapter.holdKey
+          ? await this.adapter.holdKey(holdKeyInput, durationMs, args.modifiers, {
+              appRef: args.app_ref,
+              strategy: args.strategy,
+            })
+          : await this.adapter.pressKey(holdKeyInput, args.modifiers, {
+              appRef: args.app_ref,
+              strategy: args.strategy,
+            });
+        return await this.attachPostActionState(holdReceipt, args.return_state, args.app_ref);
       }
 
       case "set_value": {
@@ -647,64 +899,78 @@ export class MCPServer {
 
       // --- High-level ---
       case "find_element": {
-        const state = sanitizeState(await this.adapter.getAppState(args.app_ref, { detail: "compact" }));
-        const compact = reduceToCompactState(state);
-        const match = compact.elements.find(
+        const rawState = await this.adapter.getAppState(args.app_ref, { detail: "compact" });
+        const { cleanState } = this.recordObservedState(rawState, args.app_ref);
+        const compact = reduceToCompactState(cleanState);
+        const rawMatches = compact.elements.filter(
           (e) =>
             e.n.toLowerCase().includes(args.name.toLowerCase()) &&
             (!args.role || e.r.toLowerCase() === String(args.role).toLowerCase())
         );
-        return match || { not_found: true, searched_name: args.name };
+        const prioritized = disambiguateCompactMatches(rawMatches, args.name, args.role, "clickable");
+        return prioritized[0] || rawMatches[0] || { not_found: true, searched_name: args.name };
       }
 
       case "click_element": {
-        const state = sanitizeState(await this.adapter.getAppState(args.app_ref, { detail: "compact" }));
-        const compact = reduceToCompactState(state);
-        const matches = compact.elements.filter(
+        const rawState = await this.adapter.getAppState(args.app_ref, { detail: "compact" });
+        const { cleanState, canonicalRef } = this.recordObservedState(rawState, args.app_ref);
+        const compact = reduceToCompactState(cleanState);
+        const rawMatches = compact.elements.filter(
           (e) =>
             e.n.toLowerCase().includes(args.name.toLowerCase()) &&
             (!args.role || e.r.toLowerCase() === String(args.role).toLowerCase())
         );
-        if (matches.length === 0) throw new ElementNotFoundError(`Element "${args.name}" not found`);
+        if (rawMatches.length === 0) throw new ElementNotFoundError(`Element "${args.name}" not found`);
+        const matches = disambiguateCompactMatches(rawMatches, args.name, args.role, "clickable");
         if (matches.length > 1) {
           throw new AmbiguousElementError(
-            `Found ${matches.length} elements matching "${args.name}". Specify unique handle.`,
+            `Found ${matches.length} elements matching "${args.name}". Specify unique handle or role.`,
             matches
           );
         }
         const match = matches[0];
-        return await this.adapter.click({
-          type: "element",
-          state_id: state.state_id,
-          index: match.i,
-          handle: match.h,
-        });
+        const receipt = await this.adapter.click(
+          {
+            type: "element",
+            state_id: cleanState.state_id,
+            index: match.i,
+            handle: match.h,
+          },
+          { strategy: args.strategy, appRef: canonicalRef }
+        );
+        return await this.attachPostActionState(receipt, args.return_state, canonicalRef);
       }
 
       case "set_element_value": {
-        const state = sanitizeState(await this.adapter.getAppState(args.app_ref, { detail: "compact" }));
-        const compact = reduceToCompactState(state);
-        const matches = compact.elements.filter(
+        const rawState = await this.adapter.getAppState(args.app_ref, { detail: "compact" });
+        const { cleanState, canonicalRef } = this.recordObservedState(rawState, args.app_ref);
+        const compact = reduceToCompactState(cleanState);
+        const rawMatches = compact.elements.filter(
           (e) =>
             e.n.toLowerCase().includes(args.name.toLowerCase()) &&
             (!args.role || e.r.toLowerCase() === String(args.role).toLowerCase())
         );
-        if (matches.length === 0) throw new ElementNotFoundError(`Element "${args.name}" not found`);
+        if (rawMatches.length === 0) throw new ElementNotFoundError(`Element "${args.name}" not found`);
+        const matches = disambiguateCompactMatches(rawMatches, args.name, args.role, "editable");
         if (matches.length > 1) {
           throw new AmbiguousElementError(
-            `Found ${matches.length} elements matching "${args.name}". Specify unique handle.`,
+            `Found ${matches.length} elements matching "${args.name}". Specify unique handle or role.`,
             matches
           );
         }
         const match = matches[0];
-        return await this.adapter.setValue(
-          { type: "element", state_id: state.state_id, index: match.i, handle: match.h },
+        const receipt = await this.adapter.setValue(
+          { type: "element", state_id: cleanState.state_id, index: match.i, handle: match.h },
           args.value
         );
+        return await this.attachPostActionState(receipt, args.return_state, canonicalRef);
       }
 
-      case "perform_action":
-        return await this.adapter.performAction(args.target, args.action);
+      case "perform_action": {
+        const actReceipt = await this.adapter.performAction(args.target, args.action);
+        const ref = this.resolveRefForStateId(args.target?.state_id, args.app_ref);
+        return await this.attachPostActionState(actReceipt, args.return_state, ref);
+      }
 
       // --- Safety & System ---
       case "request_access":
@@ -766,48 +1032,87 @@ export class MCPServer {
       const trimmed = line.trim();
       if (!trimmed) return;
 
+      let req: any;
       try {
-        const req = JSON.parse(trimmed);
-        const { id, method, params } = req;
+        req = JSON.parse(trimmed);
+      } catch {
+        sendResponse({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error: Invalid JSON" },
+        });
+        return;
+      }
 
+      if (!req || typeof req !== "object" || Array.isArray(req)) {
+        sendResponse({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Invalid Request: expected JSON-RPC 2.0 object" },
+        });
+        return;
+      }
+
+      const hasId = Object.prototype.hasOwnProperty.call(req, "id") && req.id !== undefined;
+      const rawId = req.id;
+      const validId = typeof rawId === "string" || typeof rawId === "number" || rawId === null;
+      const responseId = typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
+
+      if (
+        req.jsonrpc !== "2.0" ||
+        typeof req.method !== "string" ||
+        req.method.trim().length === 0 ||
+        (hasId && !validId) ||
+        (req.params !== undefined && (typeof req.params !== "object" || req.params === null || Array.isArray(req.params)))
+      ) {
+        sendResponse({
+          jsonrpc: "2.0",
+          id: responseId,
+          error: { code: -32600, message: "Invalid Request" },
+        });
+        return;
+      }
+
+      const { method, params } = req;
+
+      // JSON-RPC 2.0 notifications omit `id` (`!hasId`) and MUST NEVER receive a response frame on stdout.
+      if (!hasId) {
+        return;
+      }
+
+      try {
         if (method === "initialize") {
           const requestedProto = typeof params?.protocolVersion === "string" ? params.protocolVersion : "2024-11-05";
           const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requestedProto)
             ? requestedProto
             : "2024-11-05";
 
-          if (id !== undefined) {
-            sendResponse({
-              jsonrpc: "2.0",
-              id,
-              result: {
-                protocolVersion: negotiatedVersion,
-                capabilities: {
-                  tools: { listChanged: false },
-                },
-                serverInfo: {
-                  name: "zov-computer-use",
-                  version: SERVER_VERSION,
-                },
+          sendResponse({
+            jsonrpc: "2.0",
+            id: responseId,
+            result: {
+              protocolVersion: negotiatedVersion,
+              capabilities: {
+                tools: { listChanged: false },
               },
-            });
-          }
-          return;
-        }
-
-        if (method === "notifications/initialized") {
+              serverInfo: {
+                name: "zov-computer-use",
+                version: SERVER_VERSION,
+              },
+            },
+          });
           return;
         }
 
         if (method === "ping") {
-          sendResponse({ jsonrpc: "2.0", id, result: {} });
+          sendResponse({ jsonrpc: "2.0", id: responseId, result: {} });
           return;
         }
 
         if (method === "tools/list") {
           sendResponse({
             jsonrpc: "2.0",
-            id,
+            id: responseId,
             result: {
               tools: TOOLS_MANIFEST,
             },
@@ -816,29 +1121,40 @@ export class MCPServer {
         }
 
         if (method === "tools/call") {
-          const toolName = params?.name;
+          if (typeof params?.name !== "string" || params.name.trim().length === 0) {
+            sendResponse({
+              jsonrpc: "2.0",
+              id: responseId,
+              error: { code: -32602, message: "Invalid params: tools/call requires string 'name'" },
+            });
+            return;
+          }
+          const toolName = params.name;
           const toolArgs = params?.arguments ?? {};
           const toolMeta = params?._meta;
           const result = await this.handleCallTool(toolName, toolArgs, toolMeta);
           sendResponse({
             jsonrpc: "2.0",
-            id,
+            id: responseId,
             result,
           });
           return;
         }
 
-        if (id !== undefined) {
-          sendResponse({
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32601, message: `Method not found: ${method}` },
-          });
-        }
+        sendResponse({
+          jsonrpc: "2.0",
+          id: responseId,
+          error: { code: -32601, message: `Method not found: ${method}` },
+        });
       } catch (err: any) {
         try {
           process.stderr.write(`[mcp-server] Error processing JSON-RPC: ${err?.message || String(err)}\n`);
         } catch {}
+        sendResponse({
+          jsonrpc: "2.0",
+          id: responseId,
+          error: { code: -32603, message: `Internal error: ${err?.message || String(err)}` },
+        });
       }
     };
 

@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
-import { readFile, unlink } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   type ActionResult,
@@ -14,6 +14,10 @@ import {
   type KeyOptions,
   type PermissionReport,
   type PlatformAdapter,
+  type Rectangle,
+  type ScreenshotMetadata,
+  type ScreenshotOptions,
+  type ScreenshotResult,
   type ScrollOptions,
   type Target,
   type TypeOptions,
@@ -56,9 +60,21 @@ const VALID_MODIFIERS = new Set([
   "shift",
 ]);
 
-function assertValidModifiers(modifiers: unknown[], context: string): string[] {
+function assertValidModifiers(modifiers: unknown, context: string): string[] {
+  if (modifiers === undefined || modifiers === null) return [];
+  let tokens: unknown[];
+  if (typeof modifiers === "string") {
+    const trimmed = modifiers.trim();
+    if (!trimmed) return [];
+    tokens = trimmed.split("+");
+  } else if (Array.isArray(modifiers)) {
+    tokens = modifiers;
+  } else {
+    throw new InvalidArgumentError(`${context}: modifiers must be an array of modifier strings`);
+  }
+
   const out: string[] = [];
-  for (const mod of modifiers) {
+  for (const mod of tokens) {
     if (typeof mod !== "string") {
       throw new InvalidArgumentError(`${context}: modifier must be a string`);
     }
@@ -92,10 +108,29 @@ function isEditableElement(elem: UIElement): boolean {
   );
 }
 
+function rethrowWithMutatedState(err: any, mutatedOs: boolean): never {
+  if (!mutatedOs) {
+    throw err;
+  }
+  if (err instanceof TimeoutError) {
+    if (err.actionSent) throw err;
+    throw new TimeoutError("type_text", 15000, true);
+  }
+  if (err instanceof AppNotFoundError) {
+    if (err.actionSent) throw err;
+    throw new AppNotFoundError(err.message.replace(/^Application not found or not running:\s*/i, ""), true);
+  }
+  if (err instanceof ComputerUseError) {
+    if (err.actionSent) throw err;
+    throw new ComputerUseError(err.message, err.code, err.recoverable, true);
+  }
+  throw new ComputerUseError(err?.message || String(err), "operation_failed", false, true);
+}
+
 /**
  * Windows Platform Adapter.
  * Powered by compiled native C# `windows-uia-helper.exe` (Windows UI Automation + Win32 SendInput/PrintWindow).
- * Zero PowerShell string interpolation, zero shell execution, background-first InvokePattern & ValuePattern.
+ * Zero PowerShell string interpolation, zero shell execution, background-first InvokePattern, ScrollPattern & ValuePattern.
  */
 export class WindowsAdapter implements PlatformAdapter {
   readonly platform = "win32" as const;
@@ -109,6 +144,7 @@ export class WindowsAdapter implements PlatformAdapter {
   public helperArgsPrefix: string[] = [];
 
   private heldMouseButtons = new Set<"left" | "right" | "middle">();
+  private heldKeys = new Map<string, { key: string; modifiers: string[] }>();
   private activeChildPids = new Set<number>();
   private activeTempFiles = new Set<string>();
 
@@ -129,7 +165,7 @@ export class WindowsAdapter implements PlatformAdapter {
         ? [...this.helperArgsPrefix, ...args]
         : [...args, "--parent-pid", String(process.pid)];
 
-    return new Promise<T>((resolve, reject) => {
+    return new Promise<T>((resolvePromise, rejectPromise) => {
       const child = spawn(this.helperPath, fullArgs, {
         detached: process.platform !== "win32",
         windowsHide: true,
@@ -198,7 +234,7 @@ export class WindowsAdapter implements PlatformAdapter {
 
       child.on("error", (err) => {
         finish(() => {
-          reject(
+          rejectPromise(
             new ComputerUseError(
               `Windows UIA helper failed to spawn: ${err.message}`,
               "operation_failed",
@@ -212,11 +248,11 @@ export class WindowsAdapter implements PlatformAdapter {
       child.on("close", (code, signal) => {
         finish(() => {
           if (timedOut) {
-            reject(new TimeoutError(actionLabel, timeoutMs, isMutating));
+            rejectPromise(new TimeoutError(actionLabel, timeoutMs, isMutating));
             return;
           }
           if (signal) {
-            reject(
+            rejectPromise(
               new ComputerUseError(
                 `Windows UIA helper terminated by signal ${signal} (${actionLabel})`,
                 "operation_cancelled",
@@ -230,14 +266,14 @@ export class WindowsAdapter implements PlatformAdapter {
           const trimmed = stdout.replace(/^\uFEFF/, "").trim();
           if (code === 0) {
             if (!trimmed) {
-              resolve(undefined as unknown as T);
+              resolvePromise(undefined as unknown as T);
               return;
             }
             try {
-              resolve(JSON.parse(trimmed) as T);
+              resolvePromise(JSON.parse(trimmed) as T);
               return;
             } catch (parseErr: any) {
-              reject(
+              rejectPromise(
                 new ComputerUseError(
                   `Invalid JSON from Windows UIA helper (${actionLabel}): ${parseErr.message}`,
                   "operation_failed",
@@ -254,24 +290,32 @@ export class WindowsAdapter implements PlatformAdapter {
               const parsed = JSON.parse(trimmed);
               if (parsed && typeof parsed === "object" && parsed.error) {
                 const errMsg = String(parsed.error);
+                const errSent = Boolean(parsed.action_sent);
                 switch (parsed.code) {
                   case "stale_handle":
-                    reject(new StaleHandleError("ax_path", undefined));
+                    rejectPromise(new StaleHandleError("ax_path", undefined));
                     return;
                   case "app_not_found":
-                    reject(new AppNotFoundError(errMsg));
+                    rejectPromise(new AppNotFoundError(errMsg, errSent));
                     return;
                   case "window_not_found":
-                    reject(new WindowNotFoundError(errMsg));
+                    rejectPromise(new WindowNotFoundError(errMsg));
                     return;
                   case "invalid_argument":
-                    reject(new InvalidArgumentError(errMsg));
+                    rejectPromise(new InvalidArgumentError(errMsg));
                     return;
                   case "permission_denied":
-                    reject(new PermissionDeniedError(errMsg));
+                    rejectPromise(new PermissionDeniedError(errMsg));
                     return;
                   default:
-                    reject(new ComputerUseError(errMsg, String(parsed.code || "operation_failed"), false, false));
+                    rejectPromise(
+                      new ComputerUseError(
+                        errMsg,
+                        String(parsed.code || "operation_failed"),
+                        Boolean(parsed.recoverable),
+                        errSent
+                      )
+                    );
                     return;
                 }
               }
@@ -281,7 +325,7 @@ export class WindowsAdapter implements PlatformAdapter {
           }
 
           const detail = stderr.trim() || trimmed || `exit code ${code ?? "null"}`;
-          reject(
+          rejectPromise(
             new ComputerUseError(
               `Windows UIA helper failed (${actionLabel}): ${detail}`,
               "operation_failed",
@@ -311,11 +355,19 @@ export class WindowsAdapter implements PlatformAdapter {
 
     const buttons = [...this.heldMouseButtons];
     this.heldMouseButtons.clear();
-    await Promise.all(
-      buttons.map((btn) =>
+    const keys = [...this.heldKeys.values()];
+    this.heldKeys.clear();
+
+    await Promise.all([
+      ...buttons.map((btn) =>
         this.runHelper(["pointer-op", "--op", "up", "--button", btn], 600, true).catch(() => {})
-      )
-    );
+      ),
+      ...keys.map((hk) => {
+        const upArgs = ["key", "--key", hk.key, "--op", "up"];
+        if (hk.modifiers.length > 0) upArgs.push("--modifiers", hk.modifiers.join(","));
+        return this.runHelper(upArgs, 600, true).catch(() => {});
+      }),
+    ]);
   }
 
   private rememberState(stateId: string, record: { appRef: AppRef; tree: UIElement[] }): void {
@@ -359,7 +411,7 @@ export class WindowsAdapter implements PlatformAdapter {
     if (typeof appRef.pid === "number" && appRef.pid > 0) {
       const byPid = apps.find((a) => a.pid === appRef.pid);
       if (byPid) return byPid;
-      throw new AppNotFoundError(String(appRef.pid));
+      throw new AppNotFoundError(`pid=${appRef.pid} (process not running or exited)`);
     }
     if (appRef.bundle_id) {
       const targetId = appRef.bundle_id.toLowerCase();
@@ -374,6 +426,16 @@ export class WindowsAdapter implements PlatformAdapter {
       if (exact) return exact;
       const partial = apps.find((a) => a.name.toLowerCase().includes(lower));
       if (partial) return partial;
+    }
+    if (appRef.window_id && !appRef.pid && !appRef.name && !appRef.bundle_id) {
+      const wins = await this.listWindows();
+      const win = wins.find((w) => w.id === appRef.window_id);
+      if (win) {
+        const byWinPid = apps.find((a) => a.pid === win.pid);
+        if (byWinPid) return byWinPid;
+        return { pid: win.pid, name: win.app_name, bundle_id: win.bundle_id, active: win.is_focused };
+      }
+      throw new WindowNotFoundError(appRef.window_id);
     }
     throw new AppNotFoundError(appRef.name || appRef.bundle_id || String(appRef.pid || "unknown"));
   }
@@ -392,6 +454,9 @@ export class WindowsAdapter implements PlatformAdapter {
       return this.runHelper<WindowInfo[]>(["list-windows", "--pid", String(appRef.pid)], 10000, false);
     }
     const windows = await this.runHelper<WindowInfo[]>(["list-windows"], 10000, false);
+    if (appRef?.window_id) {
+      return windows.filter((w) => w.id === appRef.window_id);
+    }
     if (appRef?.bundle_id) {
       const lower = appRef.bundle_id.toLowerCase();
       return windows.filter((w) => w.bundle_id?.toLowerCase() === lower);
@@ -410,7 +475,7 @@ export class WindowsAdapter implements PlatformAdapter {
 
   async getAppState(
     appRef: AppRef,
-    options: { detail?: "compact" | "full"; include_screenshot?: boolean } = {}
+    options: { detail?: "compact" | "full"; include_screenshot?: boolean; native_resolution?: boolean } = {}
   ): Promise<AppState> {
     const pid = await this.resolvePidFromAppRef(appRef);
     if (!pid) {
@@ -442,11 +507,23 @@ export class WindowsAdapter implements PlatformAdapter {
     this.rememberState(stateId, { appRef: canonicalRef, tree });
 
     let screenshotBase64: string | undefined;
+    let screenshotMeta: ScreenshotMetadata | undefined;
+    let screenshotErr: string | undefined;
+    let screenshotErrCode: string | undefined;
+
     if (options.include_screenshot) {
       try {
-        const shot = await this.takeScreenshot({ window_id: canonicalRef.window_id });
-        screenshotBase64 = shot.base64;
-      } catch {}
+        const shot = await this.takeScreenshot({
+          window_id: canonicalRef.window_id,
+          native_resolution: options.native_resolution,
+        });
+        const { base64, ...meta } = shot;
+        screenshotBase64 = base64;
+        screenshotMeta = meta;
+      } catch (err: any) {
+        screenshotErr = err?.message || String(err);
+        screenshotErrCode = err instanceof ComputerUseError ? err.code : "operation_failed";
+      }
     }
 
     let totalNodes = 0;
@@ -466,19 +543,18 @@ export class WindowsAdapter implements PlatformAdapter {
       element_count: totalNodes,
       timestamp: Date.now(),
       screenshot_base64: screenshotBase64,
+      ...(screenshotMeta ? { screenshot: screenshotMeta } : {}),
+      ...(screenshotErr ? { screenshot_error: screenshotErr } : {}),
+      ...(screenshotErrCode ? { screenshot_error_code: screenshotErrCode } : {}),
     };
   }
 
-  async takeScreenshot(options: { window_id?: number; display_id?: number } = {}): Promise<{
-    base64: string;
-    width: number;
-    height: number;
-    scale_factor: number;
-    point_width: number;
-    point_height: number;
-  }> {
+  async takeScreenshot(options: ScreenshotOptions = {}): Promise<ScreenshotResult> {
     if (options.window_id !== undefined && options.display_id !== undefined) {
       throw new InvalidArgumentError("Specify either window_id or display_id for screenshot, not both");
+    }
+    if (options.output_path !== undefined && (typeof options.output_path !== "string" || !options.output_path.trim())) {
+      throw new InvalidArgumentError("output_path must be a non-empty file path string");
     }
 
     const tempFile = join(tmpdir(), `zov-wincap-${randomUUID().slice(0, 8)}.png`);
@@ -505,9 +581,17 @@ export class WindowsAdapter implements PlatformAdapter {
         scale_factor: number;
         point_width: number;
         point_height: number;
+        bounds?: Rectangle;
       }>(args, 10000, false);
 
       const buffer = await readFile(tempFile);
+      let savedOutputPath: string | undefined;
+      if (options.output_path) {
+        savedOutputPath = resolve(options.output_path);
+        await mkdir(dirname(savedOutputPath), { recursive: true });
+        await writeFile(savedOutputPath, buffer);
+      }
+
       await unlink(tempFile).catch(() => {});
       this.activeTempFiles.delete(tempFile);
 
@@ -522,6 +606,9 @@ export class WindowsAdapter implements PlatformAdapter {
         scale_factor: scaleFactor,
         point_width: meta?.point_width || Math.round(width / scaleFactor),
         point_height: meta?.point_height || Math.round(height / scaleFactor),
+        ...(meta?.bounds ? { bounds: meta.bounds } : {}),
+        ...(options.window_id && meta?.bounds ? { window_bounds: meta.bounds } : {}),
+        ...(savedOutputPath ? { output_path: savedOutputPath } : {}),
       };
     } catch (err: any) {
       await unlink(tempFile).catch(() => {});
@@ -677,10 +764,11 @@ export class WindowsAdapter implements PlatformAdapter {
       throw new InvalidArgumentError("clickCount must be an integer between 1 and 10");
     }
     const strategy = options.strategy || "auto";
-    const mods = options.modifiers ? assertValidModifiers(options.modifiers, "click") : [];
+    const mods = assertValidModifiers(options.modifiers, "click");
 
     if (target.type === "element") {
       const { appRef, elem } = this.resolveTrackedElement(target);
+      const targetWinId = elem.window_id ?? appRef.window_id;
       const advertisesAXPress =
         elem.actions.includes("AXPress") ||
         elem.actions.includes("press") ||
@@ -707,6 +795,7 @@ export class WindowsAdapter implements PlatformAdapter {
             "--expected-role",
             elem.role,
           ];
+          if (targetWinId) uiaArgs.push("--expected-window-id", String(targetWinId));
           if (elem.identifier) uiaArgs.push("--expected-identifier", elem.identifier);
           if (elem.name) uiaArgs.push("--expected-name", elem.name);
           if (!elem.identifier && !elem.name && elem.bounds) {
@@ -728,6 +817,7 @@ export class WindowsAdapter implements PlatformAdapter {
           if (
             uiaErr instanceof StaleHandleError ||
             uiaErr instanceof TimeoutError ||
+            uiaErr instanceof AppNotFoundError ||
             (uiaErr instanceof ComputerUseError && uiaErr.actionSent)
           ) {
             throw uiaErr;
@@ -814,6 +904,12 @@ export class WindowsAdapter implements PlatformAdapter {
     if (mods.length > 0) {
       coordArgs.push("--modifiers", mods.join(","));
     }
+    if (options.appRef && strategy !== "event") {
+      const resolved = await this.resolveAppFromAppRef(options.appRef);
+      if (resolved?.pid) {
+        coordArgs.push("--require-pid", String(resolved.pid));
+      }
+    }
 
     await this.runHelper(coordArgs, 10000, true);
     return {
@@ -878,26 +974,6 @@ export class WindowsAdapter implements PlatformAdapter {
   }
 
   async scroll(options: ScrollOptions): Promise<ActionResult> {
-    if (options.target) {
-      if (options.target.type === "coordinate") {
-        await this.movePointer(options.target.x, options.target.y);
-      } else if (options.target.type === "element") {
-        const { elem } = this.resolveTrackedElement(options.target);
-        if (!elem.bounds || elem.bounds.width <= 0 || elem.bounds.height <= 0) {
-          throw new ComputerUseError(
-            `Element ${elem.role} "${elem.name}" lacks valid screen bounds for targeted scroll`,
-            "action_unavailable",
-            false,
-            false
-          );
-        }
-        await this.movePointer(
-          Math.round(elem.bounds.x + elem.bounds.width / 2),
-          Math.round(elem.bounds.y + elem.bounds.height / 2)
-        );
-      }
-    }
-
     const rawDeltaY =
       options.deltaY ??
       options.delta ??
@@ -908,11 +984,142 @@ export class WindowsAdapter implements PlatformAdapter {
     const deltaY = Math.round(assertFiniteCoord(rawDeltaY, "deltaY"));
     const deltaX = Math.round(assertFiniteCoord(rawDeltaX, "deltaX"));
 
-    await this.runHelper(
-      ["pointer-op", "--op", "scroll", "--delta-y", String(deltaY), "--delta-x", String(deltaX)],
-      5000,
-      true
-    );
+    let trackedAppRef: AppRef | undefined;
+    let trackedElem: UIElement | undefined;
+    let trackedStateId: string | undefined;
+
+    if (options.target?.type === "element") {
+      const resolved = this.resolveTrackedElement(options.target);
+      trackedAppRef = {
+        ...resolved.appRef,
+        ...(resolved.elem.window_id ? { window_id: resolved.elem.window_id } : {}),
+      };
+      trackedElem = resolved.elem;
+      trackedStateId = resolved.stateId;
+    }
+
+    if (options.strategy === "a11y") {
+      if (!options.target || options.target.type !== "element" || !trackedElem || !trackedAppRef) {
+        throw new InvalidArgumentError(`scroll with strategy="a11y" requires an element target`);
+      }
+      if (!trackedAppRef.pid || !Array.isArray(trackedElem.ax_path)) {
+        throw new ComputerUseError(
+          `Element "${trackedElem.name}" has no native UIA path bound in state ${trackedStateId}`,
+          "action_unavailable",
+          false,
+          false
+        );
+      }
+      const targetWinId = trackedElem.window_id ?? trackedAppRef.window_id;
+      const uiaScrollArgs = [
+        "act-element",
+        "--pid",
+        String(trackedAppRef.pid),
+        "--path",
+        JSON.stringify(trackedElem.ax_path),
+        "--action",
+        "scroll",
+        "--delta-y",
+        String(deltaY),
+        "--delta-x",
+        String(deltaX),
+        "--expected-role",
+        trackedElem.role,
+      ];
+      if (targetWinId) uiaScrollArgs.push("--expected-window-id", String(targetWinId));
+      if (trackedElem.identifier) uiaScrollArgs.push("--expected-identifier", trackedElem.identifier);
+      if (trackedElem.name) uiaScrollArgs.push("--expected-name", trackedElem.name);
+      await this.runHelper(uiaScrollArgs, 8000, true);
+      return {
+        ok: true,
+        action: "scroll",
+        action_sent: true,
+        receipt: `Dispatched background UIA ScrollPattern on ${trackedElem.role} "${trackedElem.name}": deltaY=${deltaY}, deltaX=${deltaX} (pid=${trackedAppRef.pid}, zero focus steal)`,
+        target: options.target,
+      };
+    }
+
+    const effectiveAppRef = options.appRef ?? trackedAppRef;
+    const resolvedApp = effectiveAppRef ? await this.resolveAppFromAppRef(effectiveAppRef) : undefined;
+
+    // On Windows, if the target app is in the background, attempt zero-focus UIA ScrollPattern if available,
+    // otherwise fail closed with foreground_required instead of scrolling the active foreground window!
+    if (resolvedApp && !resolvedApp.active) {
+      if (
+        options.strategy !== "event" &&
+        trackedElem &&
+        trackedAppRef?.pid &&
+        Array.isArray(trackedElem.ax_path) &&
+        (trackedElem.capabilities.includes("scrollable") || trackedElem.actions.includes("scroll"))
+      ) {
+        const targetWinId = trackedElem.window_id ?? trackedAppRef.window_id;
+        const uiaScrollArgs = [
+          "act-element",
+          "--pid",
+          String(trackedAppRef.pid),
+          "--path",
+          JSON.stringify(trackedElem.ax_path),
+          "--action",
+          "scroll",
+          "--delta-y",
+          String(deltaY),
+          "--delta-x",
+          String(deltaX),
+          "--expected-role",
+          trackedElem.role,
+        ];
+        if (targetWinId) uiaScrollArgs.push("--expected-window-id", String(targetWinId));
+        if (trackedElem.identifier) uiaScrollArgs.push("--expected-identifier", trackedElem.identifier);
+        if (trackedElem.name) uiaScrollArgs.push("--expected-name", trackedElem.name);
+        await this.runHelper(uiaScrollArgs, 8000, true);
+        return {
+          ok: true,
+          action: "scroll",
+          action_sent: true,
+          receipt: `Dispatched background UIA ScrollPattern on ${trackedElem.role} "${trackedElem.name}": deltaY=${deltaY}, deltaX=${deltaX} (pid=${trackedAppRef.pid}, zero focus steal)`,
+          target: options.target,
+        };
+      }
+      throw new ComputerUseError(
+        `Target app "${resolvedApp.name}" (pid=${resolvedApp.pid}) is in the background on Windows; pass a scrollable element target with UIA ScrollPattern or focus the window before wheel scroll.`,
+        "foreground_required",
+        false,
+        false
+      );
+    }
+
+    let scrollX: number | undefined;
+    let scrollY: number | undefined;
+
+    if (options.target) {
+      if (options.target.type === "coordinate") {
+        scrollX = Math.round(assertFiniteCoord(options.target.x, "target.x"));
+        scrollY = Math.round(assertFiniteCoord(options.target.y, "target.y"));
+        await this.movePointer(scrollX, scrollY);
+      } else if (options.target.type === "element" && trackedElem) {
+        if (!trackedElem.bounds || trackedElem.bounds.width <= 0 || trackedElem.bounds.height <= 0) {
+          throw new ComputerUseError(
+            `Element ${trackedElem.role} "${trackedElem.name}" lacks valid screen bounds for targeted scroll`,
+            "action_unavailable",
+            false,
+            false
+          );
+        }
+        scrollX = Math.round(trackedElem.bounds.x + trackedElem.bounds.width / 2);
+        scrollY = Math.round(trackedElem.bounds.y + trackedElem.bounds.height / 2);
+        await this.movePointer(scrollX, scrollY);
+      }
+    }
+
+    const scrollArgs = ["pointer-op", "--op", "scroll", "--delta-y", String(deltaY), "--delta-x", String(deltaX)];
+    if (resolvedApp?.pid && options.strategy !== "event") {
+      scrollArgs.push("--require-pid", String(resolvedApp.pid));
+      if (scrollX !== undefined && scrollY !== undefined) {
+        scrollArgs.push("--x", String(scrollX), "--y", String(scrollY));
+      }
+    }
+
+    await this.runHelper(scrollArgs, 5000, true);
     return {
       ok: true,
       action: "scroll",
@@ -922,39 +1129,7 @@ export class WindowsAdapter implements PlatformAdapter {
   }
 
   async typeText(text: string, options?: TypeOptions, target?: Target): Promise<ActionResult> {
-    if (target) {
-      if (target.type === "element") {
-        const { elem } = this.resolveTrackedElement(target);
-        if (!isEditableElement(elem)) {
-          throw new ComputerUseError(
-            `Target element ${elem.role} "${elem.name}" is not editable; refusing to click non-editable control during typeText`,
-            "not_settable",
-            false,
-            false
-          );
-        }
-
-        if (options?.strategy !== "event") {
-          try {
-            return await this.setValue(target, text);
-          } catch (setErr: any) {
-            if (setErr instanceof StaleHandleError || setErr instanceof TimeoutError || options?.strategy === "a11y") {
-              throw setErr;
-            }
-            await this.click(target, { strategy: options?.strategy });
-            await new Promise((r) => setTimeout(r, 80));
-          }
-        } else {
-          await this.click(target, { strategy: "event" });
-          await new Promise((r) => setTimeout(r, 80));
-        }
-      } else {
-        await this.click(target, { strategy: options?.strategy });
-        await new Promise((r) => setTimeout(r, 80));
-      }
-    }
-
-    if (options?.strategy === "a11y" && !target) {
+    if (options?.strategy === "a11y" && (!target || target.type !== "element")) {
       throw new ComputerUseError(
         `type/type_text with strategy="a11y" requires an editable element target (or use set_value)`,
         "action_unavailable",
@@ -963,7 +1138,42 @@ export class WindowsAdapter implements PlatformAdapter {
       );
     }
 
-    const resolvedApp = options?.appRef ? await this.resolveAppFromAppRef(options.appRef) : undefined;
+    let trackedElementAppRef: AppRef | undefined;
+    if (target?.type === "element") {
+      const { appRef, elem } = this.resolveTrackedElement(target);
+      trackedElementAppRef = {
+        ...appRef,
+        ...(elem.window_id ? { window_id: elem.window_id } : {}),
+      };
+      if (!isEditableElement(elem)) {
+        throw new ComputerUseError(
+          `Target element ${elem.role} "${elem.name}" is not editable; refusing to click non-editable control during typeText`,
+          "not_settable",
+          false,
+          false
+        );
+      }
+
+      if (options?.strategy !== "event") {
+        try {
+          return await this.setValue(target, text);
+        } catch (setErr: any) {
+          if (
+            setErr instanceof StaleHandleError ||
+            setErr instanceof TimeoutError ||
+            setErr instanceof AppNotFoundError ||
+            (setErr instanceof ComputerUseError && setErr.actionSent) ||
+            options?.strategy === "a11y"
+          ) {
+            throw setErr;
+          }
+          // Fall through to foreground check BEFORE clicking target
+        }
+      }
+    }
+
+    const effectiveAppRef = options?.appRef ?? trackedElementAppRef;
+    const resolvedApp = effectiveAppRef ? await this.resolveAppFromAppRef(effectiveAppRef) : undefined;
     if (resolvedApp && !resolvedApp.active) {
       throw new ComputerUseError(
         `Target app "${resolvedApp.name}" (pid=${resolvedApp.pid}) is not focused on Windows; pass an editable element target for zero-focus UIA setValue, or focus the window before raw keystroke injection.`,
@@ -973,20 +1183,35 @@ export class WindowsAdapter implements PlatformAdapter {
       );
     }
 
-    if (options?.clearFirst) {
-      await this.pressKey("a", ["ctrl"], { appRef: options?.appRef, strategy: options?.strategy });
-      await this.pressKey("backspace", [], { appRef: options?.appRef, strategy: options?.strategy });
-    }
+    let mutatedOs = false;
+    try {
+      if (target) {
+        await this.click(target, {
+          strategy: options?.strategy === "event" ? "event" : options?.strategy,
+          appRef: effectiveAppRef,
+        });
+        mutatedOs = true;
+        await new Promise((r) => setTimeout(r, 80));
+      }
 
-    const dynamicTimeoutMs = Math.min(60000, Math.max(15000, text.length * 8 + 5000));
-    await this.runHelper(["type-unicode", "--text", text], dynamicTimeoutMs, true);
-    return {
-      ok: true,
-      action: "type_text",
-      action_sent: true,
-      receipt: `Typed ${text.length} characters via Win32 SendInput Unicode`,
-      target,
-    };
+      if (options?.clearFirst) {
+        await this.pressKey("a", ["ctrl"], { appRef: effectiveAppRef, strategy: options?.strategy });
+        mutatedOs = true;
+        await this.pressKey("backspace", [], { appRef: effectiveAppRef, strategy: options?.strategy });
+      }
+
+      const dynamicTimeoutMs = Math.min(60000, Math.max(15000, text.length * 8 + 5000));
+      await this.runHelper(["type-unicode", "--text", text], dynamicTimeoutMs, true);
+      return {
+        ok: true,
+        action: "type_text",
+        action_sent: true,
+        receipt: `Typed ${text.length} characters via Win32 SendInput Unicode`,
+        target,
+      };
+    } catch (err: any) {
+      rethrowWithMutatedState(err, mutatedOs);
+    }
   }
 
   async pressKey(key: string, modifiers: string[] = [], options?: KeyOptions): Promise<ActionResult> {
@@ -1039,6 +1264,76 @@ export class WindowsAdapter implements PlatformAdapter {
     };
   }
 
+  async holdKey(
+    key: string,
+    durationMs = 500,
+    modifiers: string[] = [],
+    options?: KeyOptions
+  ): Promise<ActionResult> {
+    if (typeof key !== "string" || key.length === 0) {
+      throw new InvalidArgumentError("key must be a non-empty string");
+    }
+    if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0 || durationMs > 10000) {
+      throw new InvalidArgumentError("duration_ms must be a finite number between 0 and 10000");
+    }
+    if (!Array.isArray(modifiers)) {
+      throw new InvalidArgumentError("modifiers must be an array of modifier strings");
+    }
+    const cleanModifiers = assertValidModifiers(modifiers, "holdKey");
+
+    if (options?.strategy === "a11y") {
+      throw new ComputerUseError(
+        `hold_key does not support strategy="a11y"; use strategy="auto" or "event"`,
+        "action_unavailable",
+        false,
+        false
+      );
+    }
+
+    const resolvedApp = options?.appRef ? await this.resolveAppFromAppRef(options.appRef) : undefined;
+    if (resolvedApp && !resolvedApp.active) {
+      throw new ComputerUseError(
+        `Target app "${resolvedApp.name}" (pid=${resolvedApp.pid}) is in the background on Windows; activate the window first before hold_key.`,
+        "foreground_required",
+        false,
+        false
+      );
+    }
+
+    const roundedMs = Math.round(durationMs);
+    const helperArgs = ["key", "--key", key, "--hold-ms", String(roundedMs)];
+    if (cleanModifiers.length > 0) {
+      helperArgs.push("--modifiers", cleanModifiers.join(","));
+    }
+    if (resolvedApp?.pid) {
+      helperArgs.push("--pid", String(resolvedApp.pid));
+    }
+
+    const trackId = randomUUID();
+    this.heldKeys.set(trackId, { key, modifiers: cleanModifiers });
+
+    try {
+      await this.runHelper(helperArgs, Math.max(15000, roundedMs + 5000), true);
+      this.heldKeys.delete(trackId);
+    } catch (err) {
+      if (this.heldKeys.has(trackId)) {
+        this.heldKeys.delete(trackId);
+        const upArgs = ["key", "--key", key, "--op", "up"];
+        if (cleanModifiers.length > 0) upArgs.push("--modifiers", cleanModifiers.join(","));
+        await this.runHelper(upArgs, 800, true).catch(() => {});
+      }
+      throw err;
+    }
+
+    const modDesc = cleanModifiers.length ? ` with ${cleanModifiers.join("+")}` : "";
+    return {
+      ok: true,
+      action: "hold_key",
+      action_sent: true,
+      receipt: `Held key: ${key}${modDesc} for ${roundedMs}ms`,
+    };
+  }
+
   async hotkey(keys: string[], options?: KeyOptions): Promise<ActionResult> {
     if (!Array.isArray(keys) || keys.length === 0) {
       throw new InvalidArgumentError("Hotkey requires at least one key");
@@ -1080,6 +1375,7 @@ export class WindowsAdapter implements PlatformAdapter {
       );
     }
 
+    const targetWinId = elem.window_id ?? appRef.window_id;
     const helperArgs = [
       "act-element",
       "--pid",
@@ -1091,6 +1387,9 @@ export class WindowsAdapter implements PlatformAdapter {
       "--expected-role",
       elem.role,
     ];
+    if (targetWinId) {
+      helperArgs.push("--expected-window-id", String(targetWinId));
+    }
     if (elem.identifier) {
       helperArgs.push("--expected-identifier", elem.identifier);
     }

@@ -28,14 +28,14 @@ flowchart TD
     end
 
     subgraph PlatformLayer["Platform Adapters"]
-        Mac["packages/platform-macos<br/>(Native Swift ApplicationServices + CoreGraphics Helper)"]
-        Win["packages/platform-windows<br/>(Experimental Skeleton - Fails Closed)"]
+        Mac["packages/platform-macos<br/>(Native Swift ApplicationServices + CoreGraphics + SkyLight Helper)"]
+        Win["packages/platform-windows<br/>(Native C# UI Automation + Win32 PrintWindow / SendInput Helper)"]
         Lin["packages/platform-linux<br/>(Experimental Skeleton - Fails Closed)"]
     end
 
     subgraph OSLayer["Operating System Subsystems"]
-        OSX["macOS Accessibility (HIServices) & CoreGraphics"]
-        WINX["Windows Stub (UnsupportedPlatformError)"]
+        OSX["macOS Accessibility, CoreGraphics & SkyLight Background Window Sessions"]
+        WINX["Windows UI Automation + Win32 Per-Monitor DPI v2"]
         LINX["Linux Stub (UnsupportedPlatformError)"]
     end
 
@@ -64,6 +64,6 @@ flowchart TD
 - Maintains strict stdio stream cleanliness: `stdout` carries exclusively JSON-RPC envelopes; diagnostics write to `stderr`.
 
 ### C. Platform Adapters
-- **macOS (`packages/platform-macos`)**: Compiled native Swift `ApplicationServices` + `CoreGraphics` + `AppKit` helper (`macos-ax-helper`), weak `dlsym` lookup for `_AXUIElementGetWindow`, bounded 8s `inspect` deadline, background zero-focus `AXPress` with secondary TOCTOU role + identifier/name verification, occlusion-verified coordinate fallback (with AX hit-test disambiguation for click-through overlays), `postToPid` background keyboard delivery, and Retina `scale_factor` metadata on `screencapture`.
-- **Windows (`packages/platform-windows`)**: Pure fail-closed skeleton throwing `UnsupportedPlatformError` (zero PowerShell command execution, zero fake-success).
+- **macOS (`packages/platform-macos`)**: Compiled native Swift `ApplicationServices` + `CoreGraphics` + `SkyLight` helper (`macos-ax-helper`), per-window `CGWindowID` handle scoping, bounded 8s `inspect` deadline with lazy on-demand `AXEnhancedUserInterface`, background zero-focus `AXPress` with secondary TOCTOU window/role/identifier/name verification, occlusion-penetrating SkyLight per-window click/scroll/key sessions (zero cursor warp, zero window raise, popup/context-menu preserving), localized + canonical bundle name resolution, and shadow-free `1x` logical-point `ImageContent` screenshots.
+- **Windows (`packages/platform-windows`)**: Compiled native C# `UIAutomationClient` + Win32 helper (`windows-uia-helper.exe`) built via Windows `.NET Framework 4.x csc.exe` (Per-Monitor DPI v2), zero-focus `InvokePattern`/`ValuePattern`/`TogglePattern`/`ScrollPattern`, `ShellExecuteExW(SW_SHOWNOACTIVATE)` background launch, `PrintWindow(PW_RENDERFULLCONTENT)` window screenshots, and surrogate-safe Unicode `SendInput`.
 - **Linux (`packages/platform-linux`)**: Pure fail-closed skeleton throwing `UnsupportedPlatformError` (zero fake-success).

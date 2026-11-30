@@ -67,9 +67,17 @@ export function assignHandlesToTree(
   let counter = 0;
   const handleFrequencies = new Map<string, UIElement[]>();
 
-  function traverse(node: UIElement, currentRoleChain: string): UIElement {
+  function traverse(node: UIElement, currentRoleChain: string, inheritedWindowId?: number): UIElement {
+    const explicitWinId =
+      typeof node.window_id === "number" && node.window_id > 0
+        ? node.window_id
+        : inheritedWindowId;
+    const effectiveWinId = explicitWinId ?? windowId;
+    if (explicitWinId !== undefined) {
+      node.window_id = explicitWinId;
+    }
     node.index = counter++;
-    node.handle = generateElementHandle(windowId, node, currentRoleChain);
+    node.handle = generateElementHandle(effectiveWinId, node, currentRoleChain);
 
     const list = handleFrequencies.get(node.handle) || [];
     list.push(node);
@@ -77,12 +85,12 @@ export function assignHandlesToTree(
 
     const nextRoleChain = currentRoleChain ? `${currentRoleChain}>${node.role}` : node.role;
     if (Array.isArray(node.children) && node.children.length > 0) {
-      node.children = node.children.map((child) => traverse(child, nextRoleChain));
+      node.children = node.children.map((child) => traverse(child, nextRoleChain, explicitWinId));
     }
     return node;
   }
 
-  const processed = elements.map((elem) => traverse(elem, parentRoleChain));
+  const processed = elements.map((elem) => traverse(elem, parentRoleChain, undefined));
 
   // Mark ambiguity for any collisions
   for (const matchedNodes of handleFrequencies.values()) {

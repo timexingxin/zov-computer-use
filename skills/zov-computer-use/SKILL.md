@@ -67,9 +67,10 @@ Two target formats are supported:
 Rules:
 - Always prefer an element target when the observed AX/UIA tree contains the control.
 - Never translate image pixel coordinates into an element target.
-- **Display Scaling Conversion**:
-  - **macOS Retina**: `screenshot` returns physical PNG pixel dimensions (`width`, `height`) alongside `scale_factor` (typically `2`) and logical `point_width` / `point_height`, whereas `click` / `move_pointer` operate in Quartz global **point** coordinates (`x = Math.round(px_x / scale_factor)`, plus `window.bounds.x/y` for window-scoped captures).
-  - **Windows Per-Monitor DPI v2**: `windows-uia-helper.exe` runs Per-Monitor DPI Aware v2, so `bounds`, `screenshot` pixels, and `click` / `move_pointer` coordinates all share native physical screen pixels directly (for window-scoped `window_id` screenshots, add `window.bounds.x` and `window.bounds.y`).
+- **Display Scaling & Native `ImageContent` (`v1.3.0`)**:
+  - `screenshot` and `get_app_state(include_screenshot=true)` return standard MCP `ImageContent` (`{ type: "image", data, mimeType: "image/png" }`) alongside lightweight JSON metadata (`bounds`, `width`, `height`, `scale_factor`, optional `output_path`).
+  - **macOS (`1px == 1pt` by default)**: `screenshot` captures shadow-free windows (`screencapture -x -o -l <window_id>`) and downsamples Retina rasters to `1x` logical points by default (`width === point_width`, `scale_factor === 1`), so pixel coordinates map 1:1 to Quartz points (`x = bounds.x + px_x`, `y = bounds.y + px_y`). Only if `native_resolution: true` is passed must pixel offsets be divided by `scale_factor`.
+  - **Windows Per-Monitor DPI v2**: `windows-uia-helper.exe` runs Per-Monitor DPI Aware v2, so `bounds`, `screenshot` pixels, and `click` / `move_pointer` coordinates all share native physical screen pixels directly (`x = bounds.x + px_x`, `y = bounds.y + px_y` for window captures).
 
 ## 4. Action Strategy & Strict No-Foreground Contract
 

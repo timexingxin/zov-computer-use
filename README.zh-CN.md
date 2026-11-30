@@ -16,10 +16,10 @@
 1. **双平台自适应实战 Skills（`skills/`）**
    - **`computer-use-orchestrator`**：总控路由与安全策略层——遵循“API/CLI 优先 → 网页走浏览器 DOM 工具 → 原生桌面走 `zov-cua` 语义树”，内置单写入者窗口约束、后台安全关窗及异常恢复规则。
    - **`zov-computer-use`**：具体工具执行协议——规范 `Observe → Act → Verify` 闭环、状态质量分级（GOOD / DEGRADED / FAILED）、`return_state="compact"` 单轮原子刷新、macOS（`⌘⇧G`）与 Windows 原生文件对话框处理、DPI 缩放对齐与高危动作护栏，并附带跨平台只读验收探针 `scripts/rpc_probe.py`。
-2. **双平台原生编译 MCP 服务端（`packages/`，`zov-cua`）**
-   - **macOS 原生引擎（`macos-ax-helper`）**：基于 Swift `ApplicationServices` + `CoreGraphics`，支持深层 AX 树采集、后台零焦点 `AXPress` / `AXValue`、TOCTOU 二次身份校验、遮挡检测坐标兜底与 `postToPid` 后台按键。
-   - **Windows 原生引擎（`windows-uia-helper.exe`）**：基于系统内置 C# `UIAutomationClient` + Win32 `PrintWindow` / `SendInput`（启用 Per-Monitor DPI v2），彻底摒弃慢速且易注入的 PowerShell 拼接；支持后台零焦点 `InvokePattern`、`ValuePattern.SetValue`、`TogglePattern`、`PrintWindow(PW_RENDERFULLCONTENT)` 后台窗口无遮挡截图、`WindowFromPoint` 遮挡拦截与原生 `IsPassword` 密码框自动脱敏（`[REDACTED_PASSWORD]`）。
-   - 统一暴露 **47 个标准工具**（`list_apps`、`list_windows`、`get_app_state`、`left_click`/`click`、`set_value`、`perform_action`、`open_application`/`launch_app`、`screenshot`、`request_access`、`stop_computer_control`、剪贴板读写及紧凑/增量状态压缩）。
+2. **双平台原生编译 MCP 服务端（`packages/`，`zov-cua` `v1.3.0`）**
+   - **macOS 原生引擎（`macos-ax-helper`）**：基于 Swift `ApplicationServices` + `CoreGraphics` + `SkyLight`，支持多窗口独立句柄隔离、深层 AX 树采集、后台零焦点 `AXPress` / `AXValue`、TOCTOU 二次身份校验、无置顶无移鼠的 SkyLight 后台窗口点击/滚轮/按键穿透会话（保留右键与下拉菜单）、本地化应用名解析（如 `"Finder"` / `"访达"`）以及默认 `1x` 逻辑点（`1px == 1pt`、去阴影 `-o`）原生 MCP `ImageContent` 截图。
+   - **Windows 原生引擎（`windows-uia-helper.exe`）**：基于系统内置 C# `UIAutomationClient` + Win32 `PrintWindow` / `SendInput` / `ShellExecuteExW`（启用 Per-Monitor DPI v2），彻底摒弃慢速且易注入的 PowerShell 拼接；支持后台零焦点 `InvokePattern`、`ValuePattern.SetValue`、`TogglePattern`、`ScrollPattern`、`SW_SHOWNOACTIVATE` 无焦点启动、`PrintWindow(PW_RENDERFULLCONTENT)` 后台窗口无遮挡截图、`WindowFromPoint` 遮挡拦截、UTF-16 代理对原子输入与原生 `IsPassword` 密码框自动脱敏（`[REDACTED_PASSWORD]`）。
+   - 统一暴露 **47 个标准工具**（`list_apps`、`list_windows`、`get_app_state`、`left_click`/`click`、`set_value`、`perform_action`、`open_application`/`launch_app`、`screenshot`、`hold_key`、`request_access`、`stop_computer_control`、剪贴板读写及紧凑/增量状态压缩与冗余文本自动折叠）。
 
 ---
 

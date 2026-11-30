@@ -31,7 +31,7 @@ This skill orchestrates native desktop automation on **macOS** and **Windows** a
 
 | Backend | Primary Characteristics & Operational Boundaries |
 | --- | --- |
-| `zov-cua` (**Zov Computer Use**) | Dual-native MCP server (`@zov/mcp-server`): compiled Swift `ApplicationServices` + `CoreGraphics` (`macos-ax-helper`) on **macOS 13+** and compiled C# UI Automation + Win32 `PrintWindow`/`SendInput` (`windows-uia-helper.exe`) on **Windows 10/11**. Provides stable semantic handles (`h_*`), compact/diff tree compression, atomic `return_state="compact"`, TOCTOU identity checks, password redaction, and background-safe `click`/`set_value`/`perform_action` with zero external binary dependencies. |
+| `zov-cua` (**Zov Computer Use** `v1.3.0`) | Dual-native MCP server (`@zov/mcp-server`): compiled Swift `ApplicationServices` + `CoreGraphics` + `SkyLight` (`macos-ax-helper`) on **macOS 13+** and compiled C# UI Automation + Win32 `PrintWindow`/`SendInput`/`ShellExecuteExW` (`windows-uia-helper.exe`) on **Windows 10/11**. Provides per-window stable semantic handles (`h_*`), compact/diff tree compression with redundant `statictext` deduplication, native MCP `ImageContent` `1x` point-aligned screenshots (`output_path` supported), atomic `return_state="compact"`, TOCTOU identity checks, password redaction, and background-safe `click`/`scroll`/`key`/`set_value`/`perform_action` with zero external binary dependencies. |
 
 ## 4. Single-Writer & Main-Agent Serialization
 
