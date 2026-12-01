@@ -91,6 +91,58 @@ enum SkyLightBridge {
         return postToPid != nil && setIntField != nil && setWindowLocation != nil
     }
 
+    static var isFocusRecordAvailable: Bool {
+        return postFocusRecordFn != nil && getProcessForPidFn != nil
+    }
+
+    static func hasOpenPopupLayer(pid: pid_t) -> Bool {
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let info = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for item in info {
+            guard let ownerPid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, ownerPid == pid else {
+                continue
+            }
+            let layer = (item[kCGWindowLayer as String] as? Int) ?? 0
+            let alpha = (item[kCGWindowAlpha as String] as? Double) ?? 1.0
+            if layer > 0 && alpha > 0.01 {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func sendPairedClickPrimer(pid: pid_t, windowId: UInt32) {
+        guard let post = postToPid, let setInt = setIntField, let setWinLoc = setWindowLocation else { return }
+        for (nsType, evNum) in [(NSEvent.EventType.leftMouseDown, 1), (NSEvent.EventType.leftMouseUp, 2)] {
+            guard let nsEv = NSEvent.mouseEvent(
+                with: nsType,
+                location: NSPoint(x: -1.0, y: -1.0),
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: Int(windowId),
+                context: nil,
+                eventNumber: evNum,
+                clickCount: 1,
+                pressure: 1.0
+            ), let cg = nsEv.cgEvent?.copy() else {
+                continue
+            }
+            cg.location = CGPoint(x: -1.0, y: -1.0)
+            let raw = Unmanaged.passUnretained(cg).toOpaque()
+            setInt(raw, 3, 0)
+            setInt(raw, 7, 3)
+            setInt(raw, 40, Int64(pid))
+            setInt(raw, 51, Int64(windowId))
+            setInt(raw, 91, Int64(windowId))
+            setInt(raw, 92, Int64(windowId))
+            setWinLoc(raw, CGPoint(x: -1.0, y: -1.0))
+            let rc = post(pid, raw)
+            verifyPostStatus(rc, pid: pid, actionSentBefore: false)
+        }
+    }
+
     @discardableResult
     static func sendFocusRecord(psn: inout ZovPSN, windowId: UInt32, activate: Bool) -> Int32 {
         guard let postRec = postFocusRecordFn else { return 0 }
@@ -131,6 +183,7 @@ enum SkyLightBridge {
         pid: pid_t,
         windowId: UInt32,
         winBounds _: CGRect,
+        primeForLeftClick: Bool = false,
         resignAfter: Bool = false,
         body: () -> T
     ) -> T {
@@ -147,6 +200,9 @@ enum SkyLightBridge {
 
         if hasPsn {
             lastFocusRecordStatus = sendFocusRecord(psn: &psn, windowId: windowId, activate: true)
+            if primeForLeftClick && !hasOpenPopupLayer(pid: pid) {
+                sendPairedClickPrimer(pid: pid, windowId: windowId)
+            }
             usleep(12_000)
         }
         defer {
@@ -1273,6 +1329,7 @@ case "permissions":
         "accessibility": AXIsProcessTrusted(),
         "screen_recording": CGPreflightScreenCaptureAccess(),
         "skylight_available": SkyLightBridge.isAvailable,
+        "focus_record_available": SkyLightBridge.isFocusRecordAvailable,
     ])
 
 case "list-apps":
@@ -1574,7 +1631,13 @@ case "click-coord":
         )
         let privSrc = CGEventSource(stateID: .privateState)
         let resignKey = argVal("--resign-key") == "1"
-        SkyLightBridge.withBackgroundWindowSession(pid: pid, windowId: wid, winBounds: winRect, resignAfter: resignKey) {
+        SkyLightBridge.withBackgroundWindowSession(
+            pid: pid,
+            windowId: wid,
+            winBounds: winRect,
+            primeForLeftClick: button == "left",
+            resignAfter: resignKey
+        ) {
             if let moveEv = CGEvent(mouseEventSource: privSrc, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
                 if !flags.isEmpty { moveEv.flags = flags }
                 SkyLightBridge.postMouseToWindow(

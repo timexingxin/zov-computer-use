@@ -1,6 +1,6 @@
 {
   "name": "@zov/platform-windows",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Native Windows UI Automation & Win32 SendInput/PrintWindow adapter for Zov Computer Use.",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,7 +11,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@zov/core": "*"
+    "@zov/core": "1.4.1"
   },
   "license": "Apache-2.0"
 }

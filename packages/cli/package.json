@@ -1,6 +1,6 @@
 {
   "name": "@zov/cli",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Command-line diagnostic and execution interface for Computer Use (cua).",
   "type": "module",
   "bin": {
@@ -15,11 +15,11 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@zov/core": "*",
-    "@zov/mcp-server": "*",
-    "@zov/platform-macos": "*",
-    "@zov/platform-windows": "*",
-    "@zov/platform-linux": "*"
+    "@zov/core": "1.4.1",
+    "@zov/mcp-server": "1.4.1",
+    "@zov/platform-macos": "1.4.1",
+    "@zov/platform-windows": "1.4.1",
+    "@zov/platform-linux": "1.4.1"
   },
   "license": "Apache-2.0"
 }

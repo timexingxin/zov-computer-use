@@ -1,6 +1,6 @@
 {
   "name": "zov-computer-use",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "description": "Zov Computer Use: Turnkey macOS & Windows Native Accessibility/UIA MCP Server + Agent Skills (Zero Focus Steal).",
   "type": "module",
