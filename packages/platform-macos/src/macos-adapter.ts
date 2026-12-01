@@ -1,9 +1,9 @@
 import { execFile as execFileCallback, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -33,49 +33,22 @@ import {
   StaleHandleError,
   TimeoutError,
   WindowNotFoundError,
+  assertFiniteCoord,
+  assertNoNullBytes,
+  assertPositiveWindowId,
+  assertValidKeyOrChord,
+  assertValidModifiers,
   assignHandlesToTree,
+  isEditableElement,
+  parsePngDimensions,
   resolveElementWithAmbiguity,
+  rethrowWithMutatedState,
+  validateSafeOutputPath,
+  writePngOutputSafe,
 } from "@zov/core";
 
 const execFile = promisify(execFileCallback);
 const MAX_RETAINED_STATES = 64;
-const EDITABLE_ROLES = new Set([
-  "textfield",
-  "textarea",
-  "combobox",
-  "searchfield",
-  "securetextfield",
-]);
-const VALID_MODIFIERS = new Set([
-  "cmd",
-  "command",
-  "meta",
-  "super",
-  "win",
-  "windows",
-  "ctrl",
-  "control",
-  "alt",
-  "option",
-  "opt",
-  "shift",
-]);
-
-const RECOGNIZED_MACOS_KEYS = new Set([
-  "a", "s", "d", "f", "h", "g", "z", "x", "c", "v", "b", "q", "w", "e", "r", "y", "t",
-  "1", "!", "2", "@", "3", "#", "4", "$", "6", "^", "5", "%", "=", "+", "9", "(", "7", "&",
-  "-", "_", "8", "*", "0", ")", "]", "}", "o", "u", "[", "{", "i", "p", "return", "enter",
-  "l", "j", "'", "\"", "k", ";", ":", "\\", "|", ",", "<", "/", "?", "n", "m", ".", ">",
-  "tab", "space", " ", "`", "~", "backspace", "delete", "escape", "esc",
-  "rightcmd", "rightcommand", "cmd", "command", "meta", "super", "win", "windows",
-  "shift", "leftshift", "capslock", "alt", "option", "opt", "leftalt", "leftoption",
-  "ctrl", "control", "leftctrl", "leftcontrol", "rightshift", "rightalt", "rightoption",
-  "rightctrl", "rightcontrol", "fn", "help", "ins", "insert", "home", "pageup", "pgup",
-  "forwarddelete", "del", "end", "pagedown", "pgdn", "left", "arrowleft", "right", "arrowright",
-  "down", "arrowdown", "up", "arrowup",
-  "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
-  "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20",
-]);
 
 const CANONICAL_MACOS_BUNDLE_ALIASES: Record<string, string> = {
   finder: "com.apple.finder",
@@ -95,101 +68,9 @@ const CANONICAL_MACOS_BUNDLE_ALIASES: Record<string, string> = {
   "系统设置": "com.apple.systempreferences",
 };
 
-function assertValidModifiers(modifiers: unknown, context: string): string[] {
-  if (modifiers === undefined || modifiers === null) return [];
-  let tokens: unknown[];
-  if (typeof modifiers === "string") {
-    const trimmed = modifiers.trim();
-    if (!trimmed) return [];
-    tokens = trimmed.split("+");
-  } else if (Array.isArray(modifiers)) {
-    tokens = modifiers;
-  } else {
-    throw new InvalidArgumentError(`${context}: modifiers must be an array of modifier strings`);
-  }
-
-  const out: string[] = [];
-  for (const mod of tokens) {
-    if (typeof mod !== "string") {
-      throw new InvalidArgumentError(`${context}: modifier must be a string`);
-    }
-    const norm = mod.trim().toLowerCase();
-    if (!VALID_MODIFIERS.has(norm)) {
-      throw new InvalidArgumentError(
-        `${context}: unrecognized modifier '${mod}' (expected cmd/ctrl/alt/option/shift)`
-      );
-    }
-    out.push(norm);
-  }
-  return out;
-}
-
-function assertValidMacOSKeyOrChord(rawKey: string, context: string): void {
-  let mainKey = rawKey;
-  if (rawKey !== "+" && rawKey.includes("+")) {
-    if (rawKey.endsWith("++")) {
-      const prefix = rawKey.slice(0, -2);
-      if (!prefix) {
-        throw new InvalidArgumentError(`${context}: malformed key chord '${rawKey}'`);
-      }
-      const modParts = prefix.split("+");
-      if (modParts.some((p) => !p)) {
-        throw new InvalidArgumentError(`${context}: malformed key chord '${rawKey}'`);
-      }
-      assertValidModifiers(modParts, context);
-      mainKey = "+";
-    } else {
-      const parts = rawKey.split("+");
-      if (parts.length < 2 || parts.some((p) => !p)) {
-        throw new InvalidArgumentError(`${context}: malformed key chord '${rawKey}'`);
-      }
-      assertValidModifiers(parts.slice(0, -1), context);
-      mainKey = parts[parts.length - 1];
-    }
-  }
-
-  const lower = mainKey.toLowerCase();
-  if (!RECOGNIZED_MACOS_KEYS.has(lower) && [...mainKey].length > 1) {
-    throw new InvalidArgumentError(`${context}: unsupported or unrecognized key '${mainKey}'`);
-  }
-}
-
 function resolveNativeHelperPath(): string {
   const distDir = dirname(fileURLToPath(import.meta.url));
   return join(distDir, "bin", "macos-ax-helper");
-}
-
-function assertFiniteCoord(value: unknown, label: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > 100_000) {
-    throw new InvalidArgumentError(`${label} must be a finite number within [-100000, 100000]`);
-  }
-  return value;
-}
-
-function isEditableElement(elem: UIElement): boolean {
-  return (
-    elem.capabilities.includes("editable") ||
-    EDITABLE_ROLES.has((elem.role || "").toLowerCase())
-  );
-}
-
-function rethrowWithMutatedState(err: any, mutatedOs: boolean): never {
-  if (!mutatedOs) {
-    throw err;
-  }
-  if (err instanceof TimeoutError) {
-    if (err.actionSent) throw err;
-    throw new TimeoutError("type_text", 15000, true);
-  }
-  if (err instanceof AppNotFoundError) {
-    if (err.actionSent) throw err;
-    throw new AppNotFoundError(err.message.replace(/^Application not found or not running:\s*/i, ""), true);
-  }
-  if (err instanceof ComputerUseError) {
-    if (err.actionSent) throw err;
-    throw new ComputerUseError(err.message, err.code, err.recoverable, true);
-  }
-  throw new ComputerUseError(err?.message || String(err), "operation_failed", false, true);
 }
 
 function appCandidateNames(app: AppInfo): string[] {
@@ -218,9 +99,30 @@ export class MacOSAdapter implements PlatformAdapter {
   private heldKeys = new Map<string, { key: string; modifiers: string[]; pid?: number; window_id?: number }>();
   private activeChildPids = new Set<number>();
   private activeTempFiles = new Set<string>();
+  private cachedSkyLightAvailable?: boolean;
+  private cachedFocusRecordAvailable?: boolean;
+  private controlHalted = false;
+
+  haltControl(): void {
+    this.controlHalted = true;
+  }
 
   /** @internal */
-  public async runHelper<T>(args: string[], timeoutMs = 15000, isMutating = false): Promise<T> {
+  public async runHelper<T>(
+    args: string[],
+    timeoutMs = 15000,
+    isMutating = false,
+    allowWhenHalted = false
+  ): Promise<T> {
+    if (this.controlHalted && !allowWhenHalted) {
+      throw new ComputerUseError(
+        "Computer control was stopped via kill-switch. Start a new session to resume.",
+        "operation_cancelled",
+        false,
+        false
+      );
+    }
+    assertNoNullBytes(args, "helperArgs");
     if (!existsSync(this.helperPath)) {
       throw new ComputerUseError(
         `Native macOS AX helper binary not found at ${this.helperPath}. Run 'npm run build' on macOS with Xcode Command Line Tools installed.`,
@@ -413,14 +315,14 @@ export class MacOSAdapter implements PlatformAdapter {
 
     await Promise.all([
       ...buttons.map((btn) =>
-        this.runHelper(["pointer-op", "--op", "up", "--button", btn], 600, true).catch(() => {})
+        this.runHelper(["pointer-op", "--op", "up", "--button", btn], 600, true, true).catch(() => {})
       ),
       ...keys.map((hk) => {
         const upArgs = ["key", "--key", hk.key, "--op", "up"];
         if (hk.modifiers.length > 0) upArgs.push("--modifiers", hk.modifiers.join(","));
         if (hk.pid) upArgs.push("--pid", String(hk.pid));
         if (hk.window_id) upArgs.push("--window-id", String(hk.window_id));
-        return this.runHelper(upArgs, 600, true).catch(() => {});
+        return this.runHelper(upArgs, 600, true, true).catch(() => {});
       }),
     ]);
   }
@@ -466,12 +368,21 @@ export class MacOSAdapter implements PlatformAdapter {
     if (typeof appRef.pid === "number" && appRef.pid > 0) {
       const byPid = apps.find((a) => a.pid === appRef.pid);
       if (byPid) return byPid;
+      try {
+        const withAccessory = await this.runHelper<AppInfo[]>(["list-apps", "--include-accessory"], 4000, false);
+        const accMatch = Array.isArray(withAccessory) ? withAccessory.find((a) => a.pid === appRef.pid) : undefined;
+        if (accMatch) return accMatch;
+      } catch {}
       throw new AppNotFoundError(`pid=${appRef.pid} (process not running or exited)`);
     }
     if (appRef.bundle_id) {
       const lowerBid = appRef.bundle_id.toLowerCase();
       const found = apps.find((a) => a.bundle_id?.toLowerCase() === lowerBid);
       if (found) return found;
+      try {
+        const resolvedByBid = await this.runHelper<AppInfo>(["resolve-app", "--query", appRef.bundle_id], 4000, false);
+        if (resolvedByBid && resolvedByBid.pid > 0) return resolvedByBid;
+      } catch {}
     }
     if (appRef.name) {
       const rawLower = appRef.name.trim().toLowerCase();
@@ -521,6 +432,11 @@ export class MacOSAdapter implements PlatformAdapter {
     return app?.pid;
   }
 
+  /** @internal */
+  public async resolveAppByPid(pid: number): Promise<AppInfo | undefined> {
+    return this.resolveAppFromAppRef({ pid }).catch(() => undefined);
+  }
+
   async listApps(): Promise<AppInfo[]> {
     return this.runHelper<AppInfo[]>(["list-apps"], 10000, false);
   }
@@ -531,11 +447,34 @@ export class MacOSAdapter implements PlatformAdapter {
     }
     const windows = await this.runHelper<WindowInfo[]>(["list-windows"], 10000, false);
     if (appRef?.window_id) {
-      return windows.filter((w) => w.id === appRef.window_id);
+      const byWid = windows.filter((w) => w.id === appRef.window_id);
+      if (byWid.length > 0) return byWid;
+      try {
+        const winMeta = await this.runHelper<{ pid: number }>(
+          ["window-info", "--window-id", String(appRef.window_id)],
+          4000,
+          false
+        );
+        if (winMeta?.pid) {
+          const pidWins = await this.runHelper<WindowInfo[]>(
+            ["list-windows", "--pid", String(winMeta.pid)],
+            10000,
+            false
+          );
+          return pidWins.filter((w) => w.id === appRef.window_id);
+        }
+      } catch {}
+      return [];
     }
     if (appRef?.bundle_id) {
       const lower = appRef.bundle_id.toLowerCase();
-      return windows.filter((w) => w.bundle_id?.toLowerCase() === lower);
+      const byBid = windows.filter((w) => w.bundle_id?.toLowerCase() === lower);
+      if (byBid.length > 0) return byBid;
+      const resolved = await this.resolveAppFromAppRef({ bundle_id: appRef.bundle_id }).catch(() => undefined);
+      if (resolved?.pid) {
+        return this.runHelper<WindowInfo[]>(["list-windows", "--pid", String(resolved.pid)], 10000, false);
+      }
+      return [];
     }
     if (appRef?.name) {
       const lower = appRef.name.trim().replace(/\.app$/i, "").toLowerCase();
@@ -549,7 +488,7 @@ export class MacOSAdapter implements PlatformAdapter {
       if (directMatches.length > 0) return directMatches;
       const resolved = await this.resolveAppFromAppRef({ name: appRef.name }).catch(() => undefined);
       if (resolved?.pid) {
-        return windows.filter((w) => w.pid === resolved.pid);
+        return this.runHelper<WindowInfo[]>(["list-windows", "--pid", String(resolved.pid)], 10000, false);
       }
       return [];
     }
@@ -588,7 +527,7 @@ export class MacOSAdapter implements PlatformAdapter {
       pid: data.app.pid,
       name: data.app.name,
       bundle_id: data.app.bundle_id,
-      window_id: appRef.window_id ?? data.active_window?.id,
+      ...(appRef.window_id ? { window_id: appRef.window_id } : {}),
     };
 
     const stateId = `s_${randomUUID().slice(0, 8)}`;
@@ -600,17 +539,23 @@ export class MacOSAdapter implements PlatformAdapter {
     let screenshotErrCode: string | undefined;
 
     if (options.include_screenshot) {
-      try {
-        const shot = await this.takeScreenshot({
-          window_id: canonicalRef.window_id,
-          native_resolution: options.native_resolution,
-        });
-        const { base64, ...meta } = shot;
-        screenshotBase64 = base64;
-        screenshotMeta = meta;
-      } catch (err: any) {
-        screenshotErr = err?.message || String(err);
-        screenshotErrCode = err instanceof ComputerUseError ? err.code : "operation_failed";
+      const screenshotWinId = appRef.window_id ?? data.active_window?.id;
+      if (!screenshotWinId) {
+        screenshotErr = `Application "${data.app.name}" (pid=${data.app.pid}) has no open windows to capture`;
+        screenshotErrCode = "window_not_found";
+      } else {
+        try {
+          const shot = await this.takeScreenshot({
+            window_id: screenshotWinId,
+            native_resolution: options.native_resolution,
+          });
+          const { base64, ...meta } = shot;
+          screenshotBase64 = base64;
+          screenshotMeta = meta;
+        } catch (err: any) {
+          screenshotErr = err?.message || String(err);
+          screenshotErrCode = err instanceof ComputerUseError ? err.code : "operation_failed";
+        }
       }
     }
 
@@ -647,8 +592,8 @@ export class MacOSAdapter implements PlatformAdapter {
     if (options.display_id !== undefined && (!Number.isInteger(options.display_id) || options.display_id < 1)) {
       throw new InvalidArgumentError("display_id must be a 1-based positive display index");
     }
-    if (options.output_path !== undefined && (typeof options.output_path !== "string" || !options.output_path.trim())) {
-      throw new InvalidArgumentError("output_path must be a non-empty file path string");
+    if (options.output_path !== undefined) {
+      validateSafeOutputPath(options.output_path);
     }
 
     // 1. Validate target window_id / display_id and preflight Screen Recording permission before invoking screencapture
@@ -706,19 +651,7 @@ export class MacOSAdapter implements PlatformAdapter {
     try {
       await execFile("/usr/sbin/screencapture", args, { timeout: 10000 });
       let buffer = await readFile(tempFile);
-
-      let rawWidth = 1920;
-      let rawHeight = 1080;
-      if (
-        buffer.length >= 24 &&
-        buffer[0] === 0x89 &&
-        buffer[1] === 0x50 &&
-        buffer[2] === 0x4e &&
-        buffer[3] === 0x47
-      ) {
-        rawWidth = buffer.readUInt32BE(16);
-        rawHeight = buffer.readUInt32BE(20);
-      }
+      const { width: rawWidth, height: rawHeight } = parsePngDimensions(buffer, "screencapture");
 
       let backingScale =
         screenInfo?.main_display?.scale && screenInfo.main_display.scale > 0
@@ -797,9 +730,7 @@ export class MacOSAdapter implements PlatformAdapter {
 
       let savedOutputPath: string | undefined;
       if (options.output_path) {
-        savedOutputPath = resolve(options.output_path);
-        await mkdir(dirname(savedOutputPath), { recursive: true });
-        await writeFile(savedOutputPath, buffer);
+        savedOutputPath = await writePngOutputSafe(options.output_path, buffer);
       }
 
       await unlink(tempFile).catch(() => {});
@@ -855,6 +786,7 @@ export class MacOSAdapter implements PlatformAdapter {
     if (!nameOrBundleId || typeof nameOrBundleId !== "string" || !nameOrBundleId.trim()) {
       throw new InvalidArgumentError("Application name or bundle identifier must be a non-empty string");
     }
+    assertNoNullBytes(nameOrBundleId, "launchApp");
     const trimmed = nameOrBundleId.trim();
     const isBundleId = /^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)+$/.test(trimmed) && !trimmed.endsWith(".app");
     const openArgs = isBundleId ? ["-b", trimmed] : ["-a", trimmed];
@@ -905,10 +837,7 @@ export class MacOSAdapter implements PlatformAdapter {
   }
 
   private assertWindowId(windowId: number): number {
-    if (typeof windowId !== "number" || !Number.isInteger(windowId) || windowId <= 0) {
-      throw new InvalidArgumentError(`window_id must be a positive integer (got ${String(windowId)})`);
-    }
-    return windowId;
+    return assertPositiveWindowId(windowId);
   }
 
   async focusWindow(windowId: number): Promise<boolean> {
@@ -1271,6 +1200,12 @@ export class MacOSAdapter implements PlatformAdapter {
       if (targetWinId) axScrollArgs.push("--expected-window-id", String(targetWinId));
       if (elem.identifier) axScrollArgs.push("--expected-identifier", elem.identifier);
       if (elem.name) axScrollArgs.push("--expected-name", elem.name);
+      if (!elem.identifier && !elem.name && elem.bounds) {
+        axScrollArgs.push(
+          "--expected-bounds",
+          `${elem.bounds.x},${elem.bounds.y},${elem.bounds.width},${elem.bounds.height}`
+        );
+      }
       await this.runHelper(axScrollArgs, 8000, true);
       return {
         ok: true,
@@ -1399,6 +1334,7 @@ export class MacOSAdapter implements PlatformAdapter {
 
     let mutatedOs = false;
     try {
+      assertNoNullBytes(text, "typeText");
       if (target) {
         await this.click(target, {
           strategy: options?.strategy === "event" ? "event" : options?.strategy,
@@ -1406,6 +1342,14 @@ export class MacOSAdapter implements PlatformAdapter {
         });
         mutatedOs = true;
         await new Promise((r) => setTimeout(r, 80));
+      }
+      if (this.controlHalted) {
+        throw new ComputerUseError(
+          "Computer control was stopped via kill-switch. Start a new session to resume.",
+          "operation_cancelled",
+          false,
+          mutatedOs
+        );
       }
 
       if (options?.clearFirst) {
@@ -1441,15 +1385,12 @@ export class MacOSAdapter implements PlatformAdapter {
     }
   }
 
-  async pressKey(key: string, modifiers: string[] = [], options?: KeyOptions): Promise<ActionResult> {
+  async pressKey(key: string, modifiers: string[] | string = [], options?: KeyOptions): Promise<ActionResult> {
     if (typeof key !== "string" || key.length === 0) {
       throw new InvalidArgumentError("key must be a non-empty string");
     }
-    if (!Array.isArray(modifiers)) {
-      throw new InvalidArgumentError("modifiers must be an array of modifier strings");
-    }
     const cleanModifiers = assertValidModifiers(modifiers, "pressKey");
-    assertValidMacOSKeyOrChord(key, "pressKey");
+    assertValidKeyOrChord(key, "pressKey", { maxFunctionKey: 20 });
 
     if (options?.strategy === "a11y") {
       throw new ComputerUseError(
@@ -1507,7 +1448,7 @@ export class MacOSAdapter implements PlatformAdapter {
   async holdKey(
     key: string,
     durationMs = 500,
-    modifiers: string[] = [],
+    modifiers: string[] | string = [],
     options?: KeyOptions
   ): Promise<ActionResult> {
     if (typeof key !== "string" || key.length === 0) {
@@ -1516,11 +1457,8 @@ export class MacOSAdapter implements PlatformAdapter {
     if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0 || durationMs > 10000) {
       throw new InvalidArgumentError("duration_ms must be a finite number between 0 and 10000");
     }
-    if (!Array.isArray(modifiers)) {
-      throw new InvalidArgumentError("modifiers must be an array of modifier strings");
-    }
     const cleanModifiers = assertValidModifiers(modifiers, "holdKey");
-    assertValidMacOSKeyOrChord(key, "holdKey");
+    assertValidKeyOrChord(key, "holdKey", { maxFunctionKey: 20 });
 
     if (options?.strategy === "a11y") {
       throw new ComputerUseError(
@@ -1574,7 +1512,7 @@ export class MacOSAdapter implements PlatformAdapter {
           upArgs.push("--pid", String(resolvedApp.pid));
           if (options?.appRef?.window_id) upArgs.push("--window-id", String(options.appRef.window_id));
         }
-        await this.runHelper(upArgs, 800, true).catch(() => {});
+        await this.runHelper(upArgs, 800, true, true).catch(() => {});
       }
       throw err;
     }
@@ -1707,14 +1645,46 @@ export class MacOSAdapter implements PlatformAdapter {
 
   async checkPermissions(): Promise<PermissionReport> {
     try {
-      const res = await this.runHelper<{ accessibility: boolean; screen_recording: boolean }>(["permissions"], 5000, false);
+      const res = await this.runHelper<{
+        accessibility: boolean;
+        screen_recording: boolean;
+        skylight_available?: boolean;
+        focus_record_available?: boolean;
+      }>(["permissions"], 5000, false);
+      if (typeof res?.skylight_available === "boolean") {
+        this.cachedSkyLightAvailable = res.skylight_available;
+      }
+      if (typeof res?.focus_record_available === "boolean") {
+        this.cachedFocusRecordAvailable = res.focus_record_available;
+      }
       return {
         accessibility: Boolean(res?.accessibility),
         screen_recording: Boolean(res?.screen_recording),
+        ...(typeof res?.skylight_available === "boolean"
+          ? {
+              details: {
+                skylight_available: res.skylight_available,
+                ...(typeof res?.focus_record_available === "boolean"
+                  ? { focus_record_available: res.focus_record_available }
+                  : {}),
+              },
+            }
+          : {}),
       };
     } catch {
       return { accessibility: false, screen_recording: false };
     }
+  }
+
+  async getRuntimeDiagnostics(): Promise<Record<string, unknown>> {
+    if (this.cachedSkyLightAvailable === undefined && existsSync(this.helperPath)) {
+      await this.checkPermissions().catch(() => {});
+    }
+    return {
+      engine: "macos-ax-helper",
+      skylight_available: this.cachedSkyLightAvailable ?? false,
+      focus_record_available: this.cachedFocusRecordAvailable ?? false,
+    };
   }
 
   async requestAccess(_types?: ("accessibility" | "screen_recording")[]): Promise<PermissionReport> {

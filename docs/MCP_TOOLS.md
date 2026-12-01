@@ -1,4 +1,4 @@
-# Computer Use MCP Tools Reference (`v1.3.0`)
+# Computer Use MCP Tools Reference (`v1.4.0`)
 
 `@zov/mcp-server` (`zov-cua`) exposes **47 standardized tools** (39 primary tools + 8 backward-compatible aliases) through the Model Context Protocol (MCP), with strict runtime schema validation enforced on declared properties (unknown/camelCase fields rejected), `required` fields, enums, finite coordinates, and integer bounds.
 
@@ -54,10 +54,10 @@
 | :--- | :---: | :--- | :--- |
 | `type_text` | **Stable** | Writes text into an editable element (`setValue` first) or types Unicode characters (surrogate-pair safe on macOS & Windows); fails closed on non-editable element targets and tracks partial `action_sent` state across `click`/`clearFirst`. | `text: string`, `target?: Target`, `app_ref?: AppRef`, `clearFirst?: bool`, `strategy?`, `return_state?` |
 | `type` | **Stable** | Alias for `type_text`. | `text: string`, `target?: Target`, `app_ref?: AppRef`, `clearFirst?: bool`, `strategy?`, `return_state?` |
-| `press_key` | **Stable** | Presses a key or chord (`cmd+g`, `cmd++`, `return`, `del`, `pgup`, `pgdn`, `ins`, `f1..f20`, standalone modifiers) scoped to `app_ref` (SkyLight window session on macOS with `postToPid` 0-window fallback) or foreground. | `key/text: string`, `modifiers?: string[]`, `repeat?: 0..100`, `app_ref?: AppRef`, `strategy?`, `return_state?` |
-| `key` | **Stable** | Alias for `press_key`. | `text/key: string`, `modifiers?: string[]`, `repeat?: 0..100`, `app_ref?: AppRef`, `strategy?`, `return_state?` |
+| `press_key` | **Stable** | Presses a key or chord (`cmd+g`, `cmd++`, `return`, `del`, `pgup`, `pgdn`, `ins`, `f1..f20`, standalone modifiers via `flagsChanged`) scoped to `app_ref` (SkyLight window session on macOS with `postToPid` 0-window fallback) or foreground. | `key/text: string`, `modifiers?: string\|string[]`, `repeat?: 0..100`, `app_ref?: AppRef`, `strategy?`, `return_state?` |
+| `key` | **Stable** | Alias for `press_key`. | `text/key: string`, `modifiers?: string\|string[]`, `repeat?: 0..100`, `app_ref?: AppRef`, `strategy?`, `return_state?` |
 | `hotkey` | **Stable** | Presses simultaneous shortcut array (e.g. `["cmd", "shift", "g"]`). | `keys: string[]`, `app_ref?: AppRef`, `strategy?`, `return_state?` |
-| `hold_key` | **Stable** | Holds a key (with optional modifiers) for `duration_ms` (`0..10000`, default `500ms`) with target PID liveness checks and automatic key-up release on stop/exit. | `key/text: string`, `duration_ms?: number`, `duration?: number`, `modifiers?: string[]`, `app_ref?: AppRef`, `strategy?`, `return_state?` |
+| `hold_key` | **Stable** | Holds a key (with optional modifiers) for `duration_ms` (`0..10000`, default `500ms`) with target PID liveness checks and automatic key-up release on stop/exit/watchdog. | `key/text: string`, `duration_ms?: number`, `duration?: number`, `modifiers?: string\|string[]`, `app_ref?: AppRef`, `strategy?`, `return_state?` |
 | `set_value` | **Stable** | Semantically sets `AXValue` / UIA `ValuePattern` on an editable element without keystrokes or value echo in receipts. | `target: ElementTarget`, `value: string`, `app_ref?: AppRef`, `return_state?: "compact"\|"full"\|"none"` |
 | `select_text` | **Unsupported** | Not implemented; deterministically throws `UnsupportedPlatformError` (`code: "unsupported_platform"`). | `target: ElementTarget`, `start?: number`, `end?: number` |
 

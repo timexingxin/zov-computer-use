@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { writePngOutputSafe } from "@zov/core";
 import { MCPServer, createPlatformAdapter } from "@zov/mcp-server";
 import { runDoctor } from "./doctor.js";
 
@@ -93,9 +92,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       for (let i = 0; i < subArgs.length; i++) {
         const flag = subArgs[i];
         if ((flag === "--output" || flag === "-o") && subArgs[i + 1]) {
-          outPath = resolve(subArgs[++i]);
+          outPath = subArgs[++i];
         } else if (flag.startsWith("--output=")) {
-          outPath = resolve(flag.slice("--output=".length));
+          outPath = flag.slice("--output=".length);
         } else if (flag === "--window-id" && subArgs[i + 1]) {
           const parsed = Number(subArgs[++i]);
           if (!Number.isInteger(parsed) || parsed <= 0) {
@@ -139,10 +138,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         native_resolution: nativeResolution,
       });
       if (outPath) {
-        if (!shot.output_path) {
-          await writeFile(outPath, Buffer.from(shot.base64, "base64"));
-        }
-        console.log(`Screenshot saved to: ${outPath} (${shot.width}x${shot.height})`);
+        const finalSaved = shot.output_path || (await writePngOutputSafe(outPath, Buffer.from(shot.base64, "base64")));
+        console.log(`Screenshot saved to: ${finalSaved} (${shot.width}x${shot.height})`);
       } else {
         const { base64, ...meta } = shot;
         console.log(JSON.stringify({ ...meta, base64_length: base64.length }));

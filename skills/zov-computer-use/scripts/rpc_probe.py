@@ -181,7 +181,7 @@ class Client:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "zov-cua-readonly-probe", "version": "1.3.0"},
+                "clientInfo": {"name": "zov-cua-readonly-probe", "version": "1.4.0"},
             },
         )
         await self.notify("notifications/initialized")
@@ -247,17 +247,24 @@ async def probe(options):
     }
     client = Client(options.timeout)
     try:
-        config_path = discover_config_path(options.config)
-        receipt["config_path"] = str(config_path)
-        raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
-        servers = raw_cfg.get("mcpServers", raw_cfg)
-        if options.server not in servers:
-            raise KeyError(f"Server '{options.server}' not found in {config_path} (available: {list(servers.keys())})")
-        settings = servers[options.server]
-        environment = os.environ.copy()
-        environment.update(settings.get("env", {}))
-
-        await client.start(settings["command"], settings.get("args", []), environment)
+        if options.entry:
+            entry_path = Path(options.entry).expanduser()
+            if not entry_path.exists():
+                raise FileNotFoundError(f"Runtime entry script not found: {entry_path}")
+            receipt["entry_path"] = str(entry_path)
+            environment = os.environ.copy()
+            await client.start(options.node or "node", [str(entry_path)], environment)
+        else:
+            config_path = discover_config_path(options.config)
+            receipt["config_path"] = str(config_path)
+            raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            servers = raw_cfg.get("mcpServers", raw_cfg)
+            if options.server not in servers:
+                raise KeyError(f"Server '{options.server}' not found in {config_path} (available: {list(servers.keys())})")
+            settings = servers[options.server]
+            environment = os.environ.copy()
+            environment.update(settings.get("env", {}))
+            await client.start(settings["command"], settings.get("args", []), environment)
         init_res = await client.initialize()
         receipt["server_info"] = init_res.get("serverInfo")
         listed = await client.request("tools/list", {})
@@ -328,6 +335,8 @@ async def probe(options):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=None, help="Path to MCP JSON configuration file")
+    parser.add_argument("--entry", default=None, help="Optional direct path to runtime server.js")
+    parser.add_argument("--node", default="node", help="Node binary when --entry is used")
     parser.add_argument("--server", default="zov-cua", help="MCP server key to probe (default: zov-cua)")
     parser.add_argument("--guard", action="store_true", help="Verify subagent metadata refusal without GUI writes")
     parser.add_argument("--timeout", type=float, default=30)

@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   type ActionResult,
@@ -32,99 +32,23 @@ import {
   StaleHandleError,
   TimeoutError,
   WindowNotFoundError,
+  assertFiniteCoord,
+  assertPositiveWindowId,
+  assertValidModifiers,
   assignHandlesToTree,
+  isEditableElement,
+  parsePngDimensions,
   resolveElementWithAmbiguity,
+  rethrowWithMutatedState,
+  validateSafeOutputPath,
+  writePngOutputSafe,
 } from "@zov/core";
 
 const MAX_RETAINED_STATES = 64;
-const EDITABLE_ROLES = new Set([
-  "textfield",
-  "textarea",
-  "combobox",
-  "searchfield",
-  "securetextfield",
-]);
-
-const VALID_MODIFIERS = new Set([
-  "cmd",
-  "command",
-  "meta",
-  "super",
-  "win",
-  "windows",
-  "ctrl",
-  "control",
-  "alt",
-  "option",
-  "opt",
-  "shift",
-]);
-
-function assertValidModifiers(modifiers: unknown, context: string): string[] {
-  if (modifiers === undefined || modifiers === null) return [];
-  let tokens: unknown[];
-  if (typeof modifiers === "string") {
-    const trimmed = modifiers.trim();
-    if (!trimmed) return [];
-    tokens = trimmed.split("+");
-  } else if (Array.isArray(modifiers)) {
-    tokens = modifiers;
-  } else {
-    throw new InvalidArgumentError(`${context}: modifiers must be an array of modifier strings`);
-  }
-
-  const out: string[] = [];
-  for (const mod of tokens) {
-    if (typeof mod !== "string") {
-      throw new InvalidArgumentError(`${context}: modifier must be a string`);
-    }
-    const norm = mod.trim().toLowerCase();
-    if (!VALID_MODIFIERS.has(norm)) {
-      throw new InvalidArgumentError(
-        `${context}: unrecognized modifier '${mod}' (expected ctrl/alt/shift/cmd/win)`
-      );
-    }
-    out.push(norm);
-  }
-  return out;
-}
 
 function resolveNativeHelperPath(): string {
   const distDir = dirname(fileURLToPath(import.meta.url));
   return join(distDir, "bin", "windows-uia-helper.exe");
-}
-
-function assertFiniteCoord(value: unknown, label: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > 100_000) {
-    throw new InvalidArgumentError(`${label} must be a finite number within [-100000, 100000]`);
-  }
-  return value;
-}
-
-function isEditableElement(elem: UIElement): boolean {
-  return (
-    elem.capabilities.includes("editable") ||
-    EDITABLE_ROLES.has((elem.role || "").toLowerCase())
-  );
-}
-
-function rethrowWithMutatedState(err: any, mutatedOs: boolean): never {
-  if (!mutatedOs) {
-    throw err;
-  }
-  if (err instanceof TimeoutError) {
-    if (err.actionSent) throw err;
-    throw new TimeoutError("type_text", 15000, true);
-  }
-  if (err instanceof AppNotFoundError) {
-    if (err.actionSent) throw err;
-    throw new AppNotFoundError(err.message.replace(/^Application not found or not running:\s*/i, ""), true);
-  }
-  if (err instanceof ComputerUseError) {
-    if (err.actionSent) throw err;
-    throw new ComputerUseError(err.message, err.code, err.recoverable, true);
-  }
-  throw new ComputerUseError(err?.message || String(err), "operation_failed", false, true);
 }
 
 /**
@@ -500,7 +424,7 @@ export class WindowsAdapter implements PlatformAdapter {
       pid: data.app.pid,
       name: data.app.name,
       bundle_id: data.app.bundle_id,
-      window_id: appRef.window_id ?? data.active_window?.id,
+      ...(appRef.window_id ? { window_id: appRef.window_id } : {}),
     };
 
     const stateId = `s_${randomUUID().slice(0, 8)}`;
@@ -512,17 +436,23 @@ export class WindowsAdapter implements PlatformAdapter {
     let screenshotErrCode: string | undefined;
 
     if (options.include_screenshot) {
-      try {
-        const shot = await this.takeScreenshot({
-          window_id: canonicalRef.window_id,
-          native_resolution: options.native_resolution,
-        });
-        const { base64, ...meta } = shot;
-        screenshotBase64 = base64;
-        screenshotMeta = meta;
-      } catch (err: any) {
-        screenshotErr = err?.message || String(err);
-        screenshotErrCode = err instanceof ComputerUseError ? err.code : "operation_failed";
+      const screenshotWinId = appRef.window_id ?? data.active_window?.id;
+      if (!screenshotWinId) {
+        screenshotErr = `Application "${data.app.name}" (pid=${data.app.pid}) has no open windows to capture`;
+        screenshotErrCode = "window_not_found";
+      } else {
+        try {
+          const shot = await this.takeScreenshot({
+            window_id: screenshotWinId,
+            native_resolution: options.native_resolution,
+          });
+          const { base64, ...meta } = shot;
+          screenshotBase64 = base64;
+          screenshotMeta = meta;
+        } catch (err: any) {
+          screenshotErr = err?.message || String(err);
+          screenshotErrCode = err instanceof ComputerUseError ? err.code : "operation_failed";
+        }
       }
     }
 
@@ -553,8 +483,8 @@ export class WindowsAdapter implements PlatformAdapter {
     if (options.window_id !== undefined && options.display_id !== undefined) {
       throw new InvalidArgumentError("Specify either window_id or display_id for screenshot, not both");
     }
-    if (options.output_path !== undefined && (typeof options.output_path !== "string" || !options.output_path.trim())) {
-      throw new InvalidArgumentError("output_path must be a non-empty file path string");
+    if (options.output_path !== undefined) {
+      validateSafeOutputPath(options.output_path);
     }
 
     const tempFile = join(tmpdir(), `zov-wincap-${randomUUID().slice(0, 8)}.png`);
@@ -582,21 +512,22 @@ export class WindowsAdapter implements PlatformAdapter {
         point_width: number;
         point_height: number;
         bounds?: Rectangle;
+        capture_fallback?: string;
+        bounds_warning?: string;
       }>(args, 10000, false);
 
       const buffer = await readFile(tempFile);
+      const parsedDims = parsePngDimensions(buffer, "windows-uia-helper screenshot");
       let savedOutputPath: string | undefined;
       if (options.output_path) {
-        savedOutputPath = resolve(options.output_path);
-        await mkdir(dirname(savedOutputPath), { recursive: true });
-        await writeFile(savedOutputPath, buffer);
+        savedOutputPath = await writePngOutputSafe(options.output_path, buffer);
       }
 
       await unlink(tempFile).catch(() => {});
       this.activeTempFiles.delete(tempFile);
 
-      const width = meta?.width || 1920;
-      const height = meta?.height || 1080;
+      const width = meta?.width || parsedDims.width;
+      const height = meta?.height || parsedDims.height;
       const scaleFactor = meta?.scale_factor && meta.scale_factor > 0 ? meta.scale_factor : 1;
 
       return {
@@ -608,6 +539,8 @@ export class WindowsAdapter implements PlatformAdapter {
         point_height: meta?.point_height || Math.round(height / scaleFactor),
         ...(meta?.bounds ? { bounds: meta.bounds } : {}),
         ...(options.window_id && meta?.bounds ? { window_bounds: meta.bounds } : {}),
+        ...(meta?.capture_fallback ? { capture_fallback: meta.capture_fallback } : {}),
+        ...(meta?.bounds_warning ? { bounds_warning: meta.bounds_warning } : {}),
         ...(savedOutputPath ? { output_path: savedOutputPath } : {}),
       };
     } catch (err: any) {
@@ -659,7 +592,12 @@ export class WindowsAdapter implements PlatformAdapter {
       if (byName) return byName;
     }
 
-    return { pid: res?.pid || 0, name: nameOrPath, active: activate };
+    if (!res?.pid || res.pid <= 0) {
+      throw new AppNotFoundError(
+        `Launched '${nameOrPath}', but no running GUI process was detected`
+      );
+    }
+    return { pid: res.pid, name: nameOrPath, active: activate };
   }
 
   async focusApp(appRef: AppRef): Promise<boolean> {
@@ -670,10 +608,7 @@ export class WindowsAdapter implements PlatformAdapter {
   }
 
   private assertWindowId(windowId: number): number {
-    if (typeof windowId !== "number" || !Number.isInteger(windowId) || windowId <= 0) {
-      throw new InvalidArgumentError(`window_id must be a positive integer (got ${String(windowId)})`);
-    }
-    return windowId;
+    return assertPositiveWindowId(windowId);
   }
 
   async focusWindow(windowId: number): Promise<boolean> {
@@ -873,6 +808,9 @@ export class WindowsAdapter implements PlatformAdapter {
       if (appRef.pid) {
         coordArgs.push("--require-pid", String(appRef.pid));
       }
+      if (targetWinId) {
+        coordArgs.push("--window-id", String(targetWinId));
+      }
 
       await this.runHelper(coordArgs, 10000, true);
       return {
@@ -908,6 +846,9 @@ export class WindowsAdapter implements PlatformAdapter {
       const resolved = await this.resolveAppFromAppRef(options.appRef);
       if (resolved?.pid) {
         coordArgs.push("--require-pid", String(resolved.pid));
+      }
+      if (options.appRef.window_id) {
+        coordArgs.push("--window-id", String(options.appRef.window_id));
       }
     }
 
@@ -1029,6 +970,12 @@ export class WindowsAdapter implements PlatformAdapter {
       if (targetWinId) uiaScrollArgs.push("--expected-window-id", String(targetWinId));
       if (trackedElem.identifier) uiaScrollArgs.push("--expected-identifier", trackedElem.identifier);
       if (trackedElem.name) uiaScrollArgs.push("--expected-name", trackedElem.name);
+      if (!trackedElem.identifier && !trackedElem.name && trackedElem.bounds) {
+        uiaScrollArgs.push(
+          "--expected-bounds",
+          `${trackedElem.bounds.x},${trackedElem.bounds.y},${trackedElem.bounds.width},${trackedElem.bounds.height}`
+        );
+      }
       await this.runHelper(uiaScrollArgs, 8000, true);
       return {
         ok: true,
@@ -1071,6 +1018,12 @@ export class WindowsAdapter implements PlatformAdapter {
         if (targetWinId) uiaScrollArgs.push("--expected-window-id", String(targetWinId));
         if (trackedElem.identifier) uiaScrollArgs.push("--expected-identifier", trackedElem.identifier);
         if (trackedElem.name) uiaScrollArgs.push("--expected-name", trackedElem.name);
+        if (!trackedElem.identifier && !trackedElem.name && trackedElem.bounds) {
+          uiaScrollArgs.push(
+            "--expected-bounds",
+            `${trackedElem.bounds.x},${trackedElem.bounds.y},${trackedElem.bounds.width},${trackedElem.bounds.height}`
+          );
+        }
         await this.runHelper(uiaScrollArgs, 8000, true);
         return {
           ok: true,
@@ -1095,7 +1048,6 @@ export class WindowsAdapter implements PlatformAdapter {
       if (options.target.type === "coordinate") {
         scrollX = Math.round(assertFiniteCoord(options.target.x, "target.x"));
         scrollY = Math.round(assertFiniteCoord(options.target.y, "target.y"));
-        await this.movePointer(scrollX, scrollY);
       } else if (options.target.type === "element" && trackedElem) {
         if (!trackedElem.bounds || trackedElem.bounds.width <= 0 || trackedElem.bounds.height <= 0) {
           throw new ComputerUseError(
@@ -1107,15 +1059,18 @@ export class WindowsAdapter implements PlatformAdapter {
         }
         scrollX = Math.round(trackedElem.bounds.x + trackedElem.bounds.width / 2);
         scrollY = Math.round(trackedElem.bounds.y + trackedElem.bounds.height / 2);
-        await this.movePointer(scrollX, scrollY);
       }
     }
 
+    // Pass coordinates into pointer-op scroll so WindowFromPoint occlusion runs BEFORE moving physical cursor
     const scrollArgs = ["pointer-op", "--op", "scroll", "--delta-y", String(deltaY), "--delta-x", String(deltaX)];
+    if (scrollX !== undefined && scrollY !== undefined) {
+      scrollArgs.push("--x", String(scrollX), "--y", String(scrollY));
+    }
     if (resolvedApp?.pid && options.strategy !== "event") {
       scrollArgs.push("--require-pid", String(resolvedApp.pid));
-      if (scrollX !== undefined && scrollY !== undefined) {
-        scrollArgs.push("--x", String(scrollX), "--y", String(scrollY));
+      if (effectiveAppRef?.window_id) {
+        scrollArgs.push("--window-id", String(effectiveAppRef.window_id));
       }
     }
 
@@ -1200,8 +1155,12 @@ export class WindowsAdapter implements PlatformAdapter {
         await this.pressKey("backspace", [], { appRef: effectiveAppRef, strategy: options?.strategy });
       }
 
+      const helperArgs = ["type-unicode", "--text", text];
+      if (resolvedApp?.pid) {
+        helperArgs.push("--pid", String(resolvedApp.pid));
+      }
       const dynamicTimeoutMs = Math.min(60000, Math.max(15000, text.length * 8 + 5000));
-      await this.runHelper(["type-unicode", "--text", text], dynamicTimeoutMs, true);
+      await this.runHelper(helperArgs, dynamicTimeoutMs, true);
       return {
         ok: true,
         action: "type_text",
@@ -1214,12 +1173,9 @@ export class WindowsAdapter implements PlatformAdapter {
     }
   }
 
-  async pressKey(key: string, modifiers: string[] = [], options?: KeyOptions): Promise<ActionResult> {
+  async pressKey(key: string, modifiers: string[] | string = [], options?: KeyOptions): Promise<ActionResult> {
     if (typeof key !== "string" || key.length === 0) {
       throw new InvalidArgumentError("key must be a non-empty string");
-    }
-    if (!Array.isArray(modifiers)) {
-      throw new InvalidArgumentError("modifiers must be an array of modifier strings");
     }
     const cleanModifiers = assertValidModifiers(modifiers, "pressKey");
 
@@ -1253,6 +1209,9 @@ export class WindowsAdapter implements PlatformAdapter {
     if (options?.repeat && options.repeat > 1) {
       helperArgs.push("--repeat", String(options.repeat));
     }
+    if (resolvedApp?.pid) {
+      helperArgs.push("--pid", String(resolvedApp.pid));
+    }
 
     await this.runHelper(helperArgs, 15000, true);
     const modDesc = cleanModifiers.length ? ` with ${cleanModifiers.join("+")}` : "";
@@ -1267,7 +1226,7 @@ export class WindowsAdapter implements PlatformAdapter {
   async holdKey(
     key: string,
     durationMs = 500,
-    modifiers: string[] = [],
+    modifiers: string[] | string = [],
     options?: KeyOptions
   ): Promise<ActionResult> {
     if (typeof key !== "string" || key.length === 0) {
@@ -1275,9 +1234,6 @@ export class WindowsAdapter implements PlatformAdapter {
     }
     if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0 || durationMs > 10000) {
       throw new InvalidArgumentError("duration_ms must be a finite number between 0 and 10000");
-    }
-    if (!Array.isArray(modifiers)) {
-      throw new InvalidArgumentError("modifiers must be an array of modifier strings");
     }
     const cleanModifiers = assertValidModifiers(modifiers, "holdKey");
 
@@ -1449,5 +1405,11 @@ export class WindowsAdapter implements PlatformAdapter {
 
   async requestAccess(_types?: ("accessibility" | "screen_recording")[]): Promise<PermissionReport> {
     return this.checkPermissions();
+  }
+
+  async getRuntimeDiagnostics(): Promise<Record<string, unknown>> {
+    return {
+      engine: "windows-uia-helper.exe",
+    };
   }
 }

@@ -1,5 +1,5 @@
 # Platform Capability & Tool Support Matrix
-> **Version**: `1.3.0`  
+> **Version**: `1.4.0`  
 > **Policy**: **Truthfulness > Tool Count**. No fake success or unexecuted stubs.
 
 This matrix documents the actual runtime support level for all **47 MCP tools** (39 primary tools + 8 aliases) exposed by `@zov/mcp-server` (`zov-cua`).

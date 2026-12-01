@@ -120,9 +120,10 @@ export function findElementInTree(
       return elem;
     }
     if (
-      matcher.name &&
+      typeof matcher.name === "string" &&
+      matcher.name.length > 0 &&
       elem.name.toLowerCase() === matcher.name.toLowerCase() &&
-      (!matcher.role || elem.role.toLowerCase() === matcher.role.toLowerCase())
+      (!matcher.role || (typeof matcher.role === "string" && elem.role.toLowerCase() === matcher.role.toLowerCase()))
     ) {
       return elem;
     }
@@ -151,9 +152,10 @@ export function resolveElementWithAmbiguity(
       } else if (matcher.index !== undefined && node.index === matcher.index) {
         matched = true;
       } else if (
-        matcher.name &&
+        typeof matcher.name === "string" &&
+        matcher.name.length > 0 &&
         node.name.toLowerCase() === matcher.name.toLowerCase() &&
-        (!matcher.role || node.role.toLowerCase() === matcher.role.toLowerCase())
+        (!matcher.role || (typeof matcher.role === "string" && node.role.toLowerCase() === matcher.role.toLowerCase()))
       ) {
         matched = true;
       }

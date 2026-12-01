@@ -37,6 +37,7 @@ namespace Zov.WindowsHelper
         public const uint SWP_NOACTIVATE = 0x0010;
 
         public const uint GA_ROOT = 2;
+        public const uint GW_OWNER = 4;
         public const uint PW_RENDERFULLCONTENT = 0x00000002;
 
         public const int SM_XVIRTUALSCREEN = 76;
@@ -211,6 +212,9 @@ namespace Zov.WindowsHelper
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
         [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT lpPoint);
@@ -787,6 +791,60 @@ namespace Zov.WindowsHelper
             return res;
         }
 
+        private static readonly object _heldLock = new object();
+        private static List<ushort> _activeHeldVks = new List<ushort>();
+
+        private static void TrackHeldVks(IList<ushort> downOrder)
+        {
+            lock (_heldLock)
+            {
+                _activeHeldVks.Clear();
+                if (downOrder != null)
+                {
+                    for (int i = downOrder.Count - 1; i >= 0; i--)
+                    {
+                        _activeHeldVks.Add(downOrder[i]);
+                    }
+                }
+            }
+        }
+
+        private static void ClearTrackedHeldVks()
+        {
+            lock (_heldLock)
+            {
+                _activeHeldVks.Clear();
+            }
+        }
+
+        private static void ReleaseActiveHeldVks()
+        {
+            List<ushort> toRelease = null;
+            lock (_heldLock)
+            {
+                if (_activeHeldVks.Count > 0)
+                {
+                    toRelease = new List<ushort>(_activeHeldVks);
+                    _activeHeldVks.Clear();
+                }
+            }
+            if (toRelease != null && toRelease.Count > 0)
+            {
+                try
+                {
+                    NativeMethods.INPUT[] rel = new NativeMethods.INPUT[toRelease.Count];
+                    for (int i = 0; i < toRelease.Count; i++)
+                    {
+                        rel[i] = MakeVkInput(toRelease[i], true);
+                    }
+                    NativeMethods.SendInput((uint)rel.Length, rel, Marshal.SizeOf(typeof(NativeMethods.INPUT)));
+                }
+                catch
+                {
+                }
+            }
+        }
+
         private static void StartParentWatchdog(int parentPid)
         {
             if (parentPid <= 0) return;
@@ -800,11 +858,13 @@ namespace Zov.WindowsHelper
                         Process p = Process.GetProcessById(parentPid);
                         if (p.HasExited)
                         {
+                            ReleaseActiveHeldVks();
                             Environment.Exit(1);
                         }
                     }
                     catch
                     {
+                        ReleaseActiveHeldVks();
                         Environment.Exit(1);
                     }
                 }
@@ -1405,6 +1465,14 @@ namespace Zov.WindowsHelper
             Console.OutputEncoding = new UTF8Encoding(false);
             Console.InputEncoding = new UTF8Encoding(false);
             NativeMethods.EnablePerMonitorDpi();
+            Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e)
+            {
+                ReleaseActiveHeldVks();
+            };
+            AppDomain.CurrentDomain.ProcessExit += delegate(object sender, EventArgs e)
+            {
+                ReleaseActiveHeldVks();
+            };
 
             if (args == null || args.Length == 0)
             {
@@ -1707,7 +1775,7 @@ namespace Zov.WindowsHelper
                     {
                         JsonOut.Fail("TOCTOU AutomationId mismatch", "stale_handle");
                     }
-                    if (!string.IsNullOrEmpty(expName) && string.IsNullOrEmpty(expId) && !string.Equals(actualName, expName, StringComparison.Ordinal))
+                    if (!string.IsNullOrEmpty(expName) && !string.Equals(actualName, expName, StringComparison.Ordinal))
                     {
                         JsonOut.Fail("TOCTOU element name mismatch", "stale_handle");
                     }
@@ -1897,6 +1965,7 @@ namespace Zov.WindowsHelper
                         int h = Math.Max(1, rc.Bottom - rc.Top);
                         double scale = NativeMethods.GetScaleForWindow(hwnd);
 
+                        bool usedScreenCopyFallback = false;
                         using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
                         {
                             bool rendered = false;
@@ -1913,6 +1982,7 @@ namespace Zov.WindowsHelper
                                 }
                                 if (!rendered)
                                 {
+                                    usedScreenCopyFallback = true;
                                     g.CopyFromScreen(rc.Left, rc.Top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
                                 }
                             }
@@ -1921,7 +1991,10 @@ namespace Zov.WindowsHelper
 
                         int ptW = (int)Math.Round(w / (scale > 0 ? scale : 1.0));
                         int ptH = (int)Math.Round(h / (scale > 0 ? scale : 1.0));
-                        Console.Out.WriteLine("{\"ok\":true,\"width\":" + JsonOut.Num(w) + ",\"height\":" + JsonOut.Num(h) + ",\"scale_factor\":" + JsonOut.NumD(scale) + ",\"point_width\":" + JsonOut.Num(ptW) + ",\"point_height\":" + JsonOut.Num(ptH) + ",\"bounds\":" + JsonOut.BoundsObj(rc.Left, rc.Top, w, h) + "}");
+                        string fallbackMeta = usedScreenCopyFallback
+                            ? ",\"capture_fallback\":\"screen_copy\",\"bounds_warning\":\"PrintWindow returned false; fell back to CopyFromScreen which may include occluding windows if target is not in foreground\""
+                            : "";
+                        Console.Out.WriteLine("{\"ok\":true,\"width\":" + JsonOut.Num(w) + ",\"height\":" + JsonOut.Num(h) + ",\"scale_factor\":" + JsonOut.NumD(scale) + ",\"point_width\":" + JsonOut.Num(ptW) + ",\"point_height\":" + JsonOut.Num(ptH) + ",\"bounds\":" + JsonOut.BoundsObj(rc.Left, rc.Top, w, h) + fallbackMeta + "}");
                         return 0;
                     }
 
@@ -2134,6 +2207,12 @@ namespace Zov.WindowsHelper
                     {
                         reqPid = ParsePositiveInt(reqPidStr, "--require-pid");
                     }
+                    string reqWidStr = GetArg(args, "--window-id");
+                    long reqWid = 0;
+                    if (!string.IsNullOrEmpty(reqWidStr))
+                    {
+                        reqWid = ParsePositiveLong(reqWidStr, "--window-id");
+                    }
 
                     if (dryRun)
                     {
@@ -2141,9 +2220,9 @@ namespace Zov.WindowsHelper
                         return 0;
                     }
 
-                    if (reqPid > 0)
+                    if (reqPid > 0 || reqWid > 0)
                     {
-                        EnsureTargetAlive(reqPid, false);
+                        if (reqPid > 0) EnsureTargetAlive(reqPid, false);
                         NativeMethods.POINT hitPt = new NativeMethods.POINT();
                         hitPt.X = x;
                         hitPt.Y = y;
@@ -2153,11 +2232,21 @@ namespace Zov.WindowsHelper
                             JsonOut.Fail("Target point is offscreen or occluded", "foreground_required");
                         }
                         IntPtr rootHwnd = NativeMethods.GetAncestor(hitHwnd, NativeMethods.GA_ROOT);
+                        IntPtr effectiveRoot = rootHwnd != IntPtr.Zero ? rootHwnd : hitHwnd;
                         uint hitPid = 0;
-                        NativeMethods.GetWindowThreadProcessId(rootHwnd != IntPtr.Zero ? rootHwnd : hitHwnd, out hitPid);
-                        if ((int)hitPid != reqPid)
+                        NativeMethods.GetWindowThreadProcessId(effectiveRoot, out hitPid);
+                        if (reqPid > 0 && (int)hitPid != reqPid)
                         {
                             JsonOut.Fail("Target point (" + x.ToString(CultureInfo.InvariantCulture) + "," + y.ToString(CultureInfo.InvariantCulture) + ") is occluded by pid=" + hitPid.ToString(CultureInfo.InvariantCulture) + " (expected pid=" + reqPid.ToString(CultureInfo.InvariantCulture) + ")", "foreground_required");
+                        }
+                        if (reqWid > 0)
+                        {
+                            IntPtr expectedHwnd = new IntPtr(reqWid);
+                            IntPtr ownerHwnd = NativeMethods.GetWindow(effectiveRoot, NativeMethods.GW_OWNER);
+                            if (effectiveRoot != expectedHwnd && hitHwnd != expectedHwnd && ownerHwnd != expectedHwnd)
+                            {
+                                JsonOut.Fail("Target point (" + x.ToString(CultureInfo.InvariantCulture) + "," + y.ToString(CultureInfo.InvariantCulture) + ") is occluded by sibling/other window_id=" + effectiveRoot.ToInt64().ToString(CultureInfo.InvariantCulture) + " (expected window_id=" + reqWid.ToString(CultureInfo.InvariantCulture) + ")", "foreground_required");
+                            }
                         }
                     }
 
@@ -2181,6 +2270,10 @@ namespace Zov.WindowsHelper
                     NormalizeVirtualCoords(x, y, out normX, out normY);
                     NativeMethods.SetCursorPos(x, y);
 
+                    if (modVks.Count > 0)
+                    {
+                        TrackHeldVks(modVks);
+                    }
                     for (int m = 0; m < modVks.Count; m++)
                     {
                         DispatchInputs(new NativeMethods.INPUT[] { MakeVkInput(modVks[m], false) });
@@ -2204,6 +2297,7 @@ namespace Zov.WindowsHelper
                         {
                             DispatchInputs(new NativeMethods.INPUT[] { MakeVkInput(modVks[m], true) });
                         }
+                        ClearTrackedHeldVks();
                         if (restoreCursor && hadSaved)
                         {
                             Thread.Sleep(15);
@@ -2305,31 +2399,66 @@ namespace Zov.WindowsHelper
                         {
                             reqScrollPid = ParsePositiveInt(reqScrollPidStr, "--require-pid");
                         }
+                        string reqScrollWidStr = GetArg(args, "--window-id");
+                        long reqScrollWid = 0;
+                        if (!string.IsNullOrEmpty(reqScrollWidStr))
+                        {
+                            reqScrollWid = ParsePositiveLong(reqScrollWidStr, "--window-id");
+                        }
+                        string sxStr = GetArg(args, "--x");
+                        string syStr = GetArg(args, "--y");
+                        bool hasScrollPt = (sxStr != null && syStr != null);
+                        int sx = 0;
+                        int sy = 0;
+                        if (hasScrollPt)
+                        {
+                            sx = (int)Math.Round(ParseCoord(sxStr, "--x"));
+                            sy = (int)Math.Round(ParseCoord(syStr, "--y"));
+                        }
                         if (!dryRun)
                         {
                             if (reqScrollPid > 0)
                             {
                                 EnsureTargetAlive(reqScrollPid, false);
-                                string sxStr = GetArg(args, "--x");
-                                string syStr = GetArg(args, "--y");
-                                if (sxStr != null && syStr != null)
+                            }
+                            if ((reqScrollPid > 0 || reqScrollWid > 0) && hasScrollPt)
+                            {
+                                NativeMethods.POINT hitPt = new NativeMethods.POINT();
+                                hitPt.X = sx;
+                                hitPt.Y = sy;
+                                IntPtr hitHwnd = NativeMethods.WindowFromPoint(hitPt);
+                                if (hitHwnd == IntPtr.Zero)
                                 {
-                                    NativeMethods.POINT hitPt = new NativeMethods.POINT();
-                                    hitPt.X = (int)Math.Round(ParseCoord(sxStr, "--x"));
-                                    hitPt.Y = (int)Math.Round(ParseCoord(syStr, "--y"));
-                                    IntPtr hitHwnd = NativeMethods.WindowFromPoint(hitPt);
-                                    if (hitHwnd == IntPtr.Zero)
+                                    JsonOut.Fail("Scroll target point is offscreen or occluded", "foreground_required");
+                                }
+                                IntPtr rootHwnd = NativeMethods.GetAncestor(hitHwnd, NativeMethods.GA_ROOT);
+                                IntPtr effectiveRoot = rootHwnd != IntPtr.Zero ? rootHwnd : hitHwnd;
+                                uint hitPid = 0;
+                                NativeMethods.GetWindowThreadProcessId(effectiveRoot, out hitPid);
+                                if (reqScrollPid > 0 && (int)hitPid != reqScrollPid)
+                                {
+                                    JsonOut.Fail("Scroll target point is occluded by pid=" + hitPid.ToString(CultureInfo.InvariantCulture) + " (expected pid=" + reqScrollPid.ToString(CultureInfo.InvariantCulture) + ")", "foreground_required");
+                                }
+                                if (reqScrollWid > 0)
+                                {
+                                    IntPtr expectedHwnd = new IntPtr(reqScrollWid);
+                                    IntPtr ownerHwnd = NativeMethods.GetWindow(effectiveRoot, NativeMethods.GW_OWNER);
+                                    if (effectiveRoot != expectedHwnd && hitHwnd != expectedHwnd && ownerHwnd != expectedHwnd)
                                     {
-                                        JsonOut.Fail("Scroll target point is offscreen or occluded", "foreground_required");
-                                    }
-                                    IntPtr rootHwnd = NativeMethods.GetAncestor(hitHwnd, NativeMethods.GA_ROOT);
-                                    uint hitPid = 0;
-                                    NativeMethods.GetWindowThreadProcessId(rootHwnd != IntPtr.Zero ? rootHwnd : hitHwnd, out hitPid);
-                                    if ((int)hitPid != reqScrollPid)
-                                    {
-                                        JsonOut.Fail("Scroll target point is occluded by pid=" + hitPid.ToString(CultureInfo.InvariantCulture) + " (expected pid=" + reqScrollPid.ToString(CultureInfo.InvariantCulture) + ")", "foreground_required");
+                                        JsonOut.Fail("Scroll target point is occluded by sibling/other window_id=" + effectiveRoot.ToInt64().ToString(CultureInfo.InvariantCulture), "foreground_required");
                                     }
                                 }
+                            }
+                            if (hasScrollPt)
+                            {
+                                int nsx = 0;
+                                int nsy = 0;
+                                NormalizeVirtualCoords(sx, sy, out nsx, out nsy);
+                                NativeMethods.SetCursorPos(sx, sy);
+                                DispatchInputs(new NativeMethods.INPUT[]
+                                {
+                                    MakeMouseInput(nsx, nsy, NativeMethods.MOUSEEVENTF_MOVE | NativeMethods.MOUSEEVENTF_ABSOLUTE | NativeMethods.MOUSEEVENTF_VIRTUALDESK, 0)
+                                });
                             }
                             if (dy != 0)
                             {
@@ -2491,6 +2620,12 @@ namespace Zov.WindowsHelper
                     }
                     else if (holdMs > 0)
                     {
+                        List<ushort> heldOrder = new List<ushort>(modVks);
+                        if (!heldOrder.Contains(mainVk))
+                        {
+                            heldOrder.Add(mainVk);
+                        }
+                        TrackHeldVks(heldOrder);
                         List<NativeMethods.INPUT> downSeq = new List<NativeMethods.INPUT>();
                         for (int m = 0; m < modVks.Count; m++) downSeq.Add(MakeVkInput(modVks[m], false));
                         downSeq.Add(MakeVkInput(mainVk, false));
@@ -2502,10 +2637,7 @@ namespace Zov.WindowsHelper
                             {
                                 if (targetPid > 0 && !IsProcessAlive(targetPid))
                                 {
-                                    List<NativeMethods.INPUT> relSeq = new List<NativeMethods.INPUT>();
-                                    relSeq.Add(MakeVkInput(mainVk, true));
-                                    for (int m = modVks.Count - 1; m >= 0; m--) relSeq.Add(MakeVkInput(modVks[m], true));
-                                    DispatchInputs(relSeq.ToArray());
+                                    ReleaseActiveHeldVks();
                                     JsonOut.FailWithSent("Target application process (pid=" + targetPid.ToString(CultureInfo.InvariantCulture) + ") exited while holding key", "app_not_found", true);
                                 }
                                 int sleepStep = Math.Min(25, remaining);
@@ -2515,10 +2647,7 @@ namespace Zov.WindowsHelper
                         }
                         finally
                         {
-                            List<NativeMethods.INPUT> upSeq = new List<NativeMethods.INPUT>();
-                            upSeq.Add(MakeVkInput(mainVk, true));
-                            for (int m = modVks.Count - 1; m >= 0; m--) upSeq.Add(MakeVkInput(modVks[m], true));
-                            DispatchInputs(upSeq.ToArray());
+                            ReleaseActiveHeldVks();
                         }
                     }
                     else

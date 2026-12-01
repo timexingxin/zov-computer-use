@@ -28,6 +28,17 @@ struct ZovPSN {
     var low: UInt32 = 0
 }
 
+var gReceivedTerminateSignal: sig_atomic_t = 0
+private let handleTerminateSignal: @convention(c) (Int32) -> Void = { _ in
+    gReceivedTerminateSignal = 1
+}
+
+func installTerminationSignalHandlers() {
+    signal(SIGTERM, handleTerminateSignal)
+    signal(SIGINT, handleTerminateSignal)
+    signal(SIGHUP, handleTerminateSignal)
+}
+
 enum SkyLightBridge {
     typealias SLEventPostToPidFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> Int32
     typealias SLEventSetIntFieldFn = @convention(c) (UnsafeMutableRawPointer, UInt32, Int64) -> Void
@@ -74,12 +85,15 @@ enum SkyLightBridge {
         return unsafeBitCast(s, to: GetProcessForPIDFn.self)
     }()
 
+    private(set) static var lastFocusRecordStatus: Int32 = 0
+
     static var isAvailable: Bool {
         return postToPid != nil && setIntField != nil && setWindowLocation != nil
     }
 
-    static func sendFocusRecord(psn: inout ZovPSN, windowId: UInt32, activate: Bool) {
-        guard let postRec = postFocusRecordFn else { return }
+    @discardableResult
+    static func sendFocusRecord(psn: inout ZovPSN, windowId: UInt32, activate: Bool) -> Int32 {
+        guard let postRec = postFocusRecordFn else { return 0 }
         var rec = [UInt8](repeating: 0, count: 0xf8)
         rec[0x04] = 0xf8
         rec[0x08] = 0x0d
@@ -88,21 +102,42 @@ enum SkyLightBridge {
         rec[0x3e] = UInt8((windowId >> 16) & 0xff)
         rec[0x3f] = UInt8((windowId >> 24) & 0xff)
         rec[0x8a] = activate ? 0x01 : 0x02
-        _ = withUnsafeMutablePointer(to: &psn) { psnPtr in
+        return withUnsafeMutablePointer(to: &psn) { psnPtr in
             rec.withUnsafeMutableBufferPointer { buf in
                 postRec(UnsafeMutableRawPointer(psnPtr), buf.baseAddress!)
             }
         }
     }
 
+    private static func verifyPostStatus(_ rc: Int32, pid: pid_t, actionSentBefore: Bool) {
+        if rc != 0 {
+            failJSON(
+                "SkyLight SLEventPostToPid(pid=\(pid)) failed with CGError \(rc)",
+                code: "operation_failed",
+                extra: [
+                    "cg_error": Int(rc),
+                    "focus_rc": Int(lastFocusRecordStatus),
+                    "action_sent": actionSentBefore,
+                ]
+            )
+        }
+    }
+
     /// Establishes synthetic per-window key status for background apps without:
     /// 1) holding leftMouseDown(-1,-1) across body(),
-    /// 2) sending leftMouseUp(-1,-1) or 0x02 resign-key after body() (which would close context menus & popups), or
+    /// 2) sending default 0x02 resign-key after body() unless explicitly requested via resignAfter (preserving context menus & popups), or
     /// 3) mutating focus state if the target PID is already frontmost.
-    static func withBackgroundWindowSession<T>(pid: pid_t, windowId: UInt32, winBounds _: CGRect, body: () -> T) -> T {
+    static func withBackgroundWindowSession<T>(
+        pid: pid_t,
+        windowId: UInt32,
+        winBounds _: CGRect,
+        resignAfter: Bool = false,
+        body: () -> T
+    ) -> T {
         let isFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
         var psn = ZovPSN()
         var hasPsn = false
+        lastFocusRecordStatus = 0
         if !isFrontmost, let getPsn = getProcessForPidFn {
             let status = withUnsafeMutablePointer(to: &psn) { ptr in
                 getPsn(pid, UnsafeMutableRawPointer(ptr))
@@ -111,8 +146,14 @@ enum SkyLightBridge {
         }
 
         if hasPsn {
-            sendFocusRecord(psn: &psn, windowId: windowId, activate: true)
-            usleep(6_000)
+            lastFocusRecordStatus = sendFocusRecord(psn: &psn, windowId: windowId, activate: true)
+            usleep(12_000)
+        }
+        defer {
+            if hasPsn && resignAfter {
+                usleep(8_000)
+                _ = sendFocusRecord(psn: &psn, windowId: windowId, activate: false)
+            }
         }
         return body()
     }
@@ -125,7 +166,8 @@ enum SkyLightBridge {
         screenPt: CGPoint,
         clickCount: Int64,
         eventNum: Int64,
-        buttonNum: Int64
+        buttonNum: Int64,
+        actionSentBefore: Bool = false
     ) {
         guard let post = postToPid, let setInt = setIntField, let setWinLoc = setWindowLocation else {
             event.postToPid(pid)
@@ -143,7 +185,8 @@ enum SkyLightBridge {
         setInt(raw, 92, Int64(windowId))
         let relPt = CGPoint(x: screenPt.x - winBounds.origin.x, y: screenPt.y - winBounds.origin.y)
         setWinLoc(raw, relPt)
-        _ = post(pid, raw)
+        let rc = post(pid, raw)
+        verifyPostStatus(rc, pid: pid, actionSentBefore: actionSentBefore)
     }
 
     static func postScrollToWindow(
@@ -151,7 +194,8 @@ enum SkyLightBridge {
         pid: pid_t,
         windowId: UInt32,
         winBounds: CGRect,
-        screenPt: CGPoint
+        screenPt: CGPoint,
+        actionSentBefore: Bool = false
     ) {
         guard let post = postToPid, let setInt = setIntField, let setWinLoc = setWindowLocation else {
             event.postToPid(pid)
@@ -165,10 +209,16 @@ enum SkyLightBridge {
         setInt(raw, 92, Int64(windowId))
         let relPt = CGPoint(x: screenPt.x - winBounds.origin.x, y: screenPt.y - winBounds.origin.y)
         setWinLoc(raw, relPt)
-        _ = post(pid, raw)
+        let rc = post(pid, raw)
+        verifyPostStatus(rc, pid: pid, actionSentBefore: actionSentBefore)
     }
 
-    static func postKeyToWindow(event: CGEvent, pid: pid_t, windowId: UInt32) {
+    static func postKeyToWindow(
+        event: CGEvent,
+        pid: pid_t,
+        windowId: UInt32,
+        actionSentBefore: Bool = false
+    ) {
         guard let post = postToPid, let setInt = setIntField else {
             event.postToPid(pid)
             return
@@ -178,7 +228,8 @@ enum SkyLightBridge {
         setInt(raw, 51, Int64(windowId))
         setInt(raw, 91, Int64(windowId))
         setInt(raw, 92, Int64(windowId))
-        _ = post(pid, raw)
+        let rc = post(pid, raw)
+        verifyPostStatus(rc, pid: pid, actionSentBefore: actionSentBefore)
     }
 }
 
@@ -829,35 +880,36 @@ func performAXScroll(on element: AXUIElement, deltaY: Double, deltaX: Double) ->
         return nil
     }
 
-    var scrolled = false
+    var scrolledY = false
     if abs(deltaY) > 0.001, let vsb = findScrollBar(element, attr: kAXVerticalScrollBarAttribute as String) {
         if let curVal = doubleAttr(vsb, kAXValueAttribute as String) {
             let step = max(-1.0, min(1.0, deltaY / 800.0))
             let nextVal = max(0.0, min(1.0, curVal + step))
             if AXUIElementSetAttributeValue(vsb, kAXValueAttribute as CFString, NSNumber(value: nextVal)) == .success {
-                scrolled = true
+                scrolledY = true
             }
         }
-        if !scrolled {
+        if !scrolledY {
             let act = deltaY > 0 ? "AXIncrementPage" : "AXDecrementPage"
             if AXUIElementPerformAction(vsb, act as CFString) == .success {
-                scrolled = true
+                scrolledY = true
             }
         }
     }
 
+    var scrolledX = false
     if abs(deltaX) > 0.001, let hsb = findScrollBar(element, attr: kAXHorizontalScrollBarAttribute as String) {
         if let curVal = doubleAttr(hsb, kAXValueAttribute as String) {
             let step = max(-1.0, min(1.0, deltaX / 800.0))
             let nextVal = max(0.0, min(1.0, curVal + step))
             if AXUIElementSetAttributeValue(hsb, kAXValueAttribute as CFString, NSNumber(value: nextVal)) == .success {
-                scrolled = true
+                scrolledX = true
             }
         }
-        if !scrolled {
+        if !scrolledX {
             let act = deltaX > 0 ? "AXIncrementPage" : "AXDecrementPage"
             if AXUIElementPerformAction(hsb, act as CFString) == .success {
-                scrolled = true
+                scrolledX = true
             }
         }
     }
@@ -866,7 +918,7 @@ func performAXScroll(on element: AXUIElement, deltaY: Double, deltaX: Double) ->
         return findScrollBar(element, attr: kAXVerticalScrollBarAttribute as String) != nil ||
                findScrollBar(element, attr: kAXHorizontalScrollBarAttribute as String) != nil
     }
-    return scrolled
+    return scrolledY || scrolledX
 }
 
 func topWindowAtPoint(x: Double, y: Double) -> (pid: Int32, owner: String, windowId: Int)? {
@@ -970,11 +1022,65 @@ func modifierFlags(from mods: [String]) -> CGEventFlags {
     return flags
 }
 
+func findPopupOrWindowContainingPoint(pid: pid_t, point: CGPoint, onlyElevatedLayers: Bool = false) -> WindowOut? {
+    guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    for item in info {
+        guard let ownerPid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              ownerPid == pid
+        else { continue }
+        let layer = (item[kCGWindowLayer as String] as? Int) ?? 0
+        if onlyElevatedLayers && layer <= 0 { continue }
+        let alpha = (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+        if alpha <= 0.01 { continue }
+        guard let b = item[kCGWindowBounds as String] as? [String: Any] else { continue }
+        let bx = (b["X"] as? NSNumber)?.doubleValue ?? 0
+        let by = (b["Y"] as? NSNumber)?.doubleValue ?? 0
+        let bw = (b["Width"] as? NSNumber)?.doubleValue ?? 0
+        let bh = (b["Height"] as? NSNumber)?.doubleValue ?? 0
+        if bw <= 2 || bh <= 2 { continue }
+        if point.x >= bx - 1 && point.x <= bx + bw + 1 && point.y >= by - 1 && point.y <= by + bh + 1 {
+            let wid = (item[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+            if wid > 0 {
+                return WindowOut(
+                    id: wid,
+                    pid: pid,
+                    title: (item[kCGWindowName as String] as? String) ?? "",
+                    app_name: (item[kCGWindowOwnerName as String] as? String) ?? "",
+                    bundle_id: nil,
+                    bundle_name: nil,
+                    bounds: RectOut(x: Int(bx.rounded()), y: Int(by.rounded()), width: Int(bw.rounded()), height: Int(bh.rounded())),
+                    is_minimized: false,
+                    is_focused: false
+                )
+            }
+        }
+    }
+    return nil
+}
+
+func verifyPointWithinWindowOrPopup(win: WindowOut, pid: pid_t, point: CGPoint?) -> WindowOut? {
+    guard let pt = point else { return win }
+    let bx = Double(win.bounds.x)
+    let by = Double(win.bounds.y)
+    let bw = Double(win.bounds.width)
+    let bh = Double(win.bounds.height)
+    if pt.x >= bx - 1 && pt.x <= bx + bw + 1 && pt.y >= by - 1 && pt.y <= by + bh + 1 {
+        return win
+    }
+    // Allow attached context menus / popovers owned by the same process (layer > 0) extending beyond primary bounds
+    if let popup = findPopupOrWindowContainingPoint(pid: pid, point: pt, onlyElevatedLayers: true) {
+        return popup
+    }
+    return nil
+}
+
 func resolveBackgroundWindow(pid: pid_t, preferredWindowId: Int?, point: CGPoint?) -> WindowOut? {
     let wins = listCGWindows(filterPid: pid)
     if let wid = preferredWindowId, wid > 0 {
         if let exact = wins.first(where: { $0.id == wid }) {
-            return exact
+            return verifyPointWithinWindowOrPopup(win: exact, pid: pid, point: point)
         }
         // Check non-layer-0 on-screen windows (e.g. open popup/context menus owned by pid)
         if let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(wid)) as? [[String: Any]],
@@ -982,12 +1088,31 @@ func resolveBackgroundWindow(pid: pid_t, preferredWindowId: Int?, point: CGPoint
            let ownerPid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
            ownerPid == pid,
            let b = item[kCGWindowBounds as String] as? [String: Any] {
+            let onScreen = (item[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+            if !onScreen {
+                // Check AXWindows to distinguish minimized windows cleanly
+                let axApp = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(axApp, 1.0)
+                var winsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
+                   let axWins = winsRef as? [AXUIElement] {
+                    for w in axWins where getAXWindowID(w) == wid {
+                        if boolAttr(w, kAXMinimizedAttribute as String, default: false) {
+                            failJSON(
+                                "Target window \(wid) (pid=\(pid)) is minimized; unminimize before dispatching background events",
+                                code: "window_not_found",
+                                extra: ["window_minimized": true]
+                            )
+                        }
+                    }
+                }
+            }
             let x = (b["X"] as? NSNumber)?.doubleValue ?? 0
             let y = (b["Y"] as? NSNumber)?.doubleValue ?? 0
             let w = (b["Width"] as? NSNumber)?.doubleValue ?? 0
             let h = (b["Height"] as? NSNumber)?.doubleValue ?? 0
             if w > 1 && h > 1 {
-                return WindowOut(
+                let candidate = WindowOut(
                     id: wid,
                     pid: pid,
                     title: (item[kCGWindowName as String] as? String) ?? "",
@@ -998,6 +1123,7 @@ func resolveBackgroundWindow(pid: pid_t, preferredWindowId: Int?, point: CGPoint
                     is_minimized: false,
                     is_focused: false
                 )
+                return verifyPointWithinWindowOrPopup(win: candidate, pid: pid, point: point)
             }
         }
         // Fallback scan via AXWindows in case window is off-screen/minimized
@@ -1008,7 +1134,15 @@ func resolveBackgroundWindow(pid: pid_t, preferredWindowId: Int?, point: CGPoint
            let axWins = winsRef as? [AXUIElement] {
             for w in axWins {
                 if getAXWindowID(w) == wid, let b = boundsAttr(w) {
-                    return WindowOut(
+                    let isMin = boolAttr(w, kAXMinimizedAttribute as String, default: false)
+                    if isMin {
+                        failJSON(
+                            "Target window \(wid) (pid=\(pid)) is minimized; unminimize before dispatching background events",
+                            code: "window_not_found",
+                            extra: ["window_minimized": true]
+                        )
+                    }
+                    let candidate = WindowOut(
                         id: wid,
                         pid: pid,
                         title: strAttr(w, kAXTitleAttribute as String) ?? "",
@@ -1016,9 +1150,10 @@ func resolveBackgroundWindow(pid: pid_t, preferredWindowId: Int?, point: CGPoint
                         bundle_id: nil,
                         bundle_name: nil,
                         bounds: b,
-                        is_minimized: boolAttr(w, kAXMinimizedAttribute as String, default: false),
+                        is_minimized: false,
                         is_focused: false
                     )
+                    return verifyPointWithinWindowOrPopup(win: candidate, pid: pid, point: point)
                 }
             }
         }
@@ -1026,40 +1161,8 @@ func resolveBackgroundWindow(pid: pid_t, preferredWindowId: Int?, point: CGPoint
     }
 
     if let pt = point {
-        // First check any on-screen window of pid (including open popups/menus at layer > 0) containing pt
-        if let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            for item in info {
-                guard let ownerPid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                      ownerPid == pid
-                else { continue }
-                let alpha = (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-                if alpha <= 0.01 { continue }
-                guard let b = item[kCGWindowBounds as String] as? [String: Any] else { continue }
-                let bx = (b["X"] as? NSNumber)?.doubleValue ?? 0
-                let by = (b["Y"] as? NSNumber)?.doubleValue ?? 0
-                let bw = (b["Width"] as? NSNumber)?.doubleValue ?? 0
-                let bh = (b["Height"] as? NSNumber)?.doubleValue ?? 0
-                if bw <= 2 || bh <= 2 { continue }
-                if pt.x >= bx - 1 && pt.x <= bx + bw + 1 && pt.y >= by - 1 && pt.y <= by + bh + 1 {
-                    let wid = (item[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
-                    if wid > 0 {
-                        return WindowOut(
-                            id: wid,
-                            pid: pid,
-                            title: (item[kCGWindowName as String] as? String) ?? "",
-                            app_name: (item[kCGWindowOwnerName as String] as? String) ?? "",
-                            bundle_id: nil,
-                            bundle_name: nil,
-                            bounds: RectOut(x: Int(bx.rounded()), y: Int(by.rounded()), width: Int(bw.rounded()), height: Int(bh.rounded())),
-                            is_minimized: false,
-                            is_focused: false
-                        )
-                    }
-                }
-            }
-        }
-        // Strict bounds contract: do NOT fall back to wins.first when explicit coordinate misses all windows of pid
-        return nil
+        // Strict bounds contract: check any on-screen window of pid (including open popups/menus) containing pt
+        return findPopupOrWindowContainingPoint(pid: pid, point: pt, onlyElevatedLayers: false)
     }
 
     return wins.first
@@ -1086,6 +1189,7 @@ let booleanFlags: Set<String> = [
     "--restore-cursor",
     "--allow-overlay",
     "--include-accessory",
+    "--resign-key",
 ]
 
 let valueFlags: Set<String> = [
@@ -1161,11 +1265,14 @@ func argVal(_ flag: String) -> String? {
     return flagMap[flag]
 }
 
+installTerminationSignalHandlers()
+
 switch subcmd {
 case "permissions":
     emitDict([
         "accessibility": AXIsProcessTrusted(),
         "screen_recording": CGPreflightScreenCaptureAccess(),
+        "skylight_available": SkyLightBridge.isAvailable,
     ])
 
 case "list-apps":
@@ -1334,18 +1441,23 @@ case "act-element":
         failJSON("Element role changed at AX path (expected \(exp), got \(actualRole)); re-observe state", code: "stale_handle")
     }
 
-    // Secondary TOCTOU identity check: prevent acting on shifted sibling controls
+    // Secondary TOCTOU identity check: enforce BOTH expectedIdentifier AND expectedName independently
+    // so shared framework identifiers (e.g. Qt6 QWebEngineNode siblings) cannot bypass label verification.
+    let hasExpId = (expectedIdent?.isEmpty == false)
+    let hasExpName = (expectedName?.isEmpty == false)
     if let expId = expectedIdent, !expId.isEmpty {
         let actualId = strAttr(el, kAXIdentifierAttribute as String) ?? strAttr(el, "AXDOMIdentifier") ?? ""
         if actualId != expId {
             failJSON("Element identifier changed at AX path (expected '\(expId)', got '\(actualId)'); re-observe state", code: "stale_handle")
         }
-    } else if let expName = expectedName, !expName.isEmpty {
+    }
+    if let expName = expectedName, !expName.isEmpty {
         let actualName = synthesizeElementName(el: el, role: actualRole, subrole: actualSubrole)
         if actualName != expName {
             failJSON("Element label changed at AX path (expected '\(expName)', got '\(actualName)'); re-observe state", code: "stale_handle")
         }
-    } else if let expBoundsRaw = argVal("--expected-bounds") {
+    }
+    if !hasExpId && !hasExpName, let expBoundsRaw = argVal("--expected-bounds") {
         let nums = expBoundsRaw.split(separator: ",").compactMap { Double($0) }
         if nums.count == 4, let actualB = boundsAttr(el) {
             let expCx = nums[0] + nums[2] / 2.0
@@ -1443,7 +1555,10 @@ case "click-coord":
     if let pid = targetPid, !forceHid, SkyLightBridge.isAvailable {
         guard let targetWin = resolveBackgroundWindow(pid: pid, preferredWindowId: preferredWid, point: pt) else {
             if let wid = preferredWid {
-                failJSON("Window not found for pid \(pid): \(wid)", code: "window_not_found")
+                failJSON(
+                    "Window \(wid) not found for pid \(pid) or coordinate (\(Int(x.rounded())), \(Int(y.rounded()))) is outside window bounds",
+                    code: "window_not_found"
+                )
             }
             failJSON(
                 "Target coordinate (\(Int(x.rounded())), \(Int(y.rounded()))) does not fall within any window of pid \(pid)",
@@ -1458,7 +1573,8 @@ case "click-coord":
             height: CGFloat(targetWin.bounds.height)
         )
         let privSrc = CGEventSource(stateID: .privateState)
-        SkyLightBridge.withBackgroundWindowSession(pid: pid, windowId: wid, winBounds: winRect) {
+        let resignKey = argVal("--resign-key") == "1"
+        SkyLightBridge.withBackgroundWindowSession(pid: pid, windowId: wid, winBounds: winRect, resignAfter: resignKey) {
             if let moveEv = CGEvent(mouseEventSource: privSrc, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
                 if !flags.isEmpty { moveEv.flags = flags }
                 SkyLightBridge.postMouseToWindow(
@@ -1469,7 +1585,8 @@ case "click-coord":
                     screenPt: pt,
                     clickCount: 0,
                     eventNum: 100,
-                    buttonNum: 0
+                    buttonNum: 0,
+                    actionSentBefore: false
                 )
                 usleep(12_000)
             }
@@ -1491,7 +1608,8 @@ case "click-coord":
                         screenPt: pt,
                         clickCount: clickIdx,
                         eventNum: evSeq,
-                        buttonNum: btnNum
+                        buttonNum: btnNum,
+                        actionSentBefore: clickIdx > 1
                     )
                     usleep(15_000)
                     SkyLightBridge.postMouseToWindow(
@@ -1502,13 +1620,21 @@ case "click-coord":
                         screenPt: pt,
                         clickCount: clickIdx,
                         eventNum: evSeq + 1,
-                        buttonNum: btnNum
+                        buttonNum: btnNum,
+                        actionSentBefore: true
                     )
                     if clickIdx < count { usleep(25_000) }
                 }
             }
         }
-        emitDict(["ok": true, "x": Int(x.rounded()), "y": Int(y.rounded()), "mode": "skylight_background", "window_id": targetWin.id])
+        emitDict([
+            "ok": true,
+            "x": Int(x.rounded()),
+            "y": Int(y.rounded()),
+            "mode": "skylight_background",
+            "window_id": targetWin.id,
+            "focus_rc": Int(SkyLightBridge.lastFocusRecordStatus),
+        ])
     }
 
     let allowOverlay = argVal("--allow-overlay") == "1"
@@ -1628,6 +1754,10 @@ case "key":
 
     let flags = modifierFlags(from: mods)
     let normalizedMods = mods.map { $0.lowercased().trimmingCharacters(in: .whitespaces) }
+    if KEY_CODES[lower] == nil && mainKey.count > 1 {
+        failJSON("Unsupported or unrecognized key: '\(mainKey)'", code: "invalid_argument")
+    }
+
     if argVal("--dry-run") == "1" {
         emitDict([
             "ok": true,
@@ -1638,10 +1768,6 @@ case "key":
             "repeat": repeatCount,
             "hold_ms": holdMs,
         ])
-    }
-
-    if KEY_CODES[lower] == nil && mainKey.count > 1 {
-        failJSON("Unsupported or unrecognized key: '\(mainKey)'", code: "invalid_argument")
     }
 
     let targetPid = argVal("--pid").flatMap { Int32($0) }
@@ -1655,10 +1781,10 @@ case "key":
 
     let src = CGEventSource(stateID: .privateState)
 
-    let dispatchSingleKeyEvent = { (ev: CGEvent) in
+    let dispatchSingleKeyEvent = { (ev: CGEvent, sentBefore: Bool) in
         if let pid = targetPid {
             if let win = bgWin, SkyLightBridge.isAvailable {
-                SkyLightBridge.postKeyToWindow(event: ev, pid: pid, windowId: UInt32(win.id))
+                SkyLightBridge.postKeyToWindow(event: ev, pid: pid, windowId: UInt32(win.id), actionSentBefore: sentBefore)
             } else {
                 // 0-window regular app fallback (e.g. Finder with 0 open windows receiving Cmd+N)
                 ev.postToPid(pid)
@@ -1675,13 +1801,14 @@ case "key":
             }
             var evFlags = flags
             if let modMask = standaloneModifierMask(forKeyCode: keyCode) {
+                ev.type = .flagsChanged
                 if isDown {
                     evFlags.insert(modMask)
-                } else if !flags.contains(modMask) {
+                } else {
                     evFlags.remove(modMask)
                 }
-            }
-            if !evFlags.isEmpty || !isDown {
+                ev.flags = evFlags
+            } else if !evFlags.isEmpty || !isDown {
                 ev.flags = evFlags
             }
             return ev
@@ -1700,19 +1827,19 @@ case "key":
 
     let runKeyLoop = {
         if keyOp == "down" {
-            dispatchSingleKeyEvent(makeKeyEvent(true))
+            dispatchSingleKeyEvent(makeKeyEvent(true), false)
             return
         }
         if keyOp == "up" {
-            dispatchSingleKeyEvent(makeKeyEvent(false))
+            dispatchSingleKeyEvent(makeKeyEvent(false), false)
             return
         }
         if holdMs > 0 {
-            dispatchSingleKeyEvent(makeKeyEvent(true))
+            dispatchSingleKeyEvent(makeKeyEvent(true), false)
             var remainingUs = holdMs * 1000
             while remainingUs > 0 {
-                if initialParentPid > 1 && getppid() != initialParentPid {
-                    dispatchSingleKeyEvent(makeKeyEvent(false))
+                if gReceivedTerminateSignal != 0 || (initialParentPid > 1 && getppid() != initialParentPid) {
+                    dispatchSingleKeyEvent(makeKeyEvent(false), true)
                     exit(1)
                 }
                 if let p = targetPid, !isTargetProcessAlive(p) {
@@ -1722,26 +1849,30 @@ case "key":
                         extra: ["action_sent": true, "process_exited": true]
                     )
                 }
-                let chunk = min(25_000, remainingUs)
+                let chunk = min(15_000, remainingUs)
                 usleep(useconds_t(chunk))
                 remainingUs -= chunk
             }
-            dispatchSingleKeyEvent(makeKeyEvent(false))
+            dispatchSingleKeyEvent(makeKeyEvent(false), true)
             return
         }
 
         for repIdx in 0..<repeatCount {
+            if gReceivedTerminateSignal != 0 {
+                exit(1)
+            }
             exitIfParentDied()
             ensureTargetAlive(targetPid, actionSent: repIdx > 0)
-            dispatchSingleKeyEvent(makeKeyEvent(true))
+            dispatchSingleKeyEvent(makeKeyEvent(true), repIdx > 0)
             usleep(8_000)
-            dispatchSingleKeyEvent(makeKeyEvent(false))
+            dispatchSingleKeyEvent(makeKeyEvent(false), true)
             if repIdx + 1 < repeatCount {
                 usleep(repIdx % 10 == 9 ? 25_000 : 15_000)
             }
         }
     }
 
+    let resignKey = argVal("--resign-key") == "1"
     if let pid = targetPid, let win = bgWin, SkyLightBridge.isAvailable {
         let winRect = CGRect(
             x: CGFloat(win.bounds.x),
@@ -1749,7 +1880,7 @@ case "key":
             width: CGFloat(win.bounds.width),
             height: CGFloat(win.bounds.height)
         )
-        SkyLightBridge.withBackgroundWindowSession(pid: pid, windowId: UInt32(win.id), winBounds: winRect) {
+        SkyLightBridge.withBackgroundWindowSession(pid: pid, windowId: UInt32(win.id), winBounds: winRect, resignAfter: resignKey) {
             runKeyLoop()
         }
     } else {
@@ -1778,12 +1909,12 @@ case "type-unicode":
 
     let src = CGEventSource(stateID: .privateState)
 
-    let postCharEvent = { (down: CGEvent, up: CGEvent) in
+    let postCharEvent = { (down: CGEvent, up: CGEvent, sentBefore: Bool) in
         if let pid = targetPid {
             if let win = bgWin, SkyLightBridge.isAvailable {
                 let wid = UInt32(win.id)
-                SkyLightBridge.postKeyToWindow(event: down, pid: pid, windowId: wid)
-                SkyLightBridge.postKeyToWindow(event: up, pid: pid, windowId: wid)
+                SkyLightBridge.postKeyToWindow(event: down, pid: pid, windowId: wid, actionSentBefore: sentBefore)
+                SkyLightBridge.postKeyToWindow(event: up, pid: pid, windowId: wid, actionSentBefore: true)
             } else {
                 down.postToPid(pid)
                 up.postToPid(pid)
@@ -1796,6 +1927,9 @@ case "type-unicode":
 
     let runTypeLoop = {
         for (charIdx, scalar) in text.enumerated() {
+            if gReceivedTerminateSignal != 0 {
+                exit(1)
+            }
             exitIfParentDied()
             if charIdx % 8 == 0 {
                 ensureTargetAlive(targetPid, actionSent: charIdx > 0)
@@ -1804,7 +1938,7 @@ case "type-unicode":
             if s == "\n" {
                 if let down = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true),
                    let up = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false) {
-                    postCharEvent(down, up)
+                    postCharEvent(down, up, charIdx > 0)
                 }
                 usleep(6_000)
                 continue
@@ -1814,12 +1948,13 @@ case "type-unicode":
                let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
                 down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
                 up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-                postCharEvent(down, up)
+                postCharEvent(down, up, charIdx > 0)
             }
             usleep(charIdx % 32 == 31 ? 12_000 : 4_000)
         }
     }
 
+    let resignKey = argVal("--resign-key") == "1"
     if let pid = targetPid, let win = bgWin, SkyLightBridge.isAvailable {
         let winRect = CGRect(
             x: CGFloat(win.bounds.x),
@@ -1827,7 +1962,7 @@ case "type-unicode":
             width: CGFloat(win.bounds.width),
             height: CGFloat(win.bounds.height)
         )
-        SkyLightBridge.withBackgroundWindowSession(pid: pid, windowId: UInt32(win.id), winBounds: winRect) {
+        SkyLightBridge.withBackgroundWindowSession(pid: pid, windowId: UInt32(win.id), winBounds: winRect, resignAfter: resignKey) {
             runTypeLoop()
         }
     } else {
@@ -2094,11 +2229,12 @@ case "pointer-op":
             ensureTargetAlive(pid, actionSent: false)
             guard let win = resolveBackgroundWindow(pid: pid, preferredWindowId: preferredWid, point: scrollPt) else {
                 if let wid = preferredWid {
-                    failJSON("Window not found for pid \(pid): \(wid)", code: "window_not_found")
+                    failJSON("Window \(wid) not found for pid \(pid) or scroll point is outside window bounds", code: "window_not_found")
                 }
                 failJSON("No target window found for pid \(pid) to receive background scroll", code: "window_not_found")
             }
             let privSrc = CGEventSource(stateID: .privateState)
+            let resignKey = argVal("--resign-key") == "1"
             if SkyLightBridge.isAvailable {
                 let wid = UInt32(win.id)
                 let winRect = CGRect(
@@ -2108,14 +2244,15 @@ case "pointer-op":
                     height: CGFloat(win.bounds.height)
                 )
                 let pt = scrollPt ?? CGPoint(x: winRect.midX, y: winRect.midY)
-                SkyLightBridge.withBackgroundWindowSession(pid: pid, windowId: wid, winBounds: winRect) {
+                SkyLightBridge.withBackgroundWindowSession(pid: pid, windowId: wid, winBounds: winRect, resignAfter: resignKey) {
                     if let ev = CGEvent(scrollWheelEvent2Source: privSrc, units: .pixel, wheelCount: 2, wheel1: wheelY, wheel2: wheelX, wheel3: 0) {
                         SkyLightBridge.postScrollToWindow(
                             event: ev,
                             pid: pid,
                             windowId: wid,
                             winBounds: winRect,
-                            screenPt: pt
+                            screenPt: pt,
+                            actionSentBefore: false
                         )
                     }
                 }

@@ -94,6 +94,7 @@ export interface ScreenshotResult {
   window_bounds?: Rectangle;
   captured_point_size?: { width: number; height: number };
   composite_bounds_mismatch?: boolean;
+  capture_fallback?: string;
   bounds_warning?: string;
   output_path?: string;
 }
@@ -208,7 +209,7 @@ export interface PermissionReport {
 }
 
 export interface PlatformAdapter {
-  readonly platform: "darwin" | "win32" | "linux";
+  readonly platform: "darwin" | "win32" | "linux" | string;
   
   // App & Window Observation
   listApps(): Promise<AppInfo[]>;
@@ -259,5 +260,7 @@ export interface PlatformAdapter {
   // System & Permission
   checkPermissions(): Promise<PermissionReport>;
   requestAccess(types?: ("accessibility" | "screen_recording")[]): Promise<PermissionReport>;
+  haltControl?(): void;
   releaseHeldInputs?(): Promise<void>;
+  getRuntimeDiagnostics?(): Promise<Record<string, unknown>>;
 }

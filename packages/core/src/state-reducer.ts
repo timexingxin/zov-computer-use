@@ -73,7 +73,7 @@ const LABEL_ABSORBING_ROLES = new Set([
   "popupbutton",
 ]);
 
-function isPlainLeafStaticText(node: UIElement): boolean {
+function isPlainLeafStaticText(node: UIElement, parentDescNorm = ""): boolean {
   if ((node.role || "").toLowerCase() !== "statictext") return false;
   if ((node.capabilities && node.capabilities.length > 0) || (node.actions && node.actions.length > 0)) {
     return false;
@@ -82,6 +82,8 @@ function isPlainLeafStaticText(node: UIElement): boolean {
   const name = (node.name || "").trim();
   const val = (node.value || "").trim();
   if (val.length > 0 && val.toLowerCase() !== name.toLowerCase()) return false;
+  const desc = (node.description || "").trim().toLowerCase();
+  if (desc.length > 0 && desc !== name.toLowerCase() && desc !== parentDescNorm) return false;
   return true;
 }
 
@@ -113,6 +115,7 @@ export function flattenAndFilterTree(
 
     if (node.children && node.children.length > 0) {
       const parentNameNorm = (node.name || "").trim().toLowerCase();
+      const parentDescNorm = (node.description || "").trim().toLowerCase();
       const canAbsorbLabel =
         filterNonInteractive &&
         parentNameNorm.length > 0 &&
@@ -121,7 +124,7 @@ export function flattenAndFilterTree(
           node.capabilities.includes("clickable"));
 
       let allChildrenAbsorbedJoin = false;
-      if (canAbsorbLabel && node.children.every(isPlainLeafStaticText)) {
+      if (canAbsorbLabel && node.children.every((c) => isPlainLeafStaticText(c, parentDescNorm))) {
         const joinedChildren = node.children
           .map((c) => (c.name || "").trim())
           .filter((s) => s.length > 0)
@@ -131,7 +134,7 @@ export function flattenAndFilterTree(
       }
 
       for (const child of node.children) {
-        if (canAbsorbLabel && isPlainLeafStaticText(child)) {
+        if (canAbsorbLabel && isPlainLeafStaticText(child, parentDescNorm)) {
           const childNameNorm = (child.name || "").trim().toLowerCase();
           if (childNameNorm === parentNameNorm || allChildrenAbsorbedJoin) {
             continue;
@@ -205,7 +208,7 @@ export function computeStateDiff(baseState: AppState, currentState: AppState): D
     const prev = baseMap.get(occKey);
     if (!prev) {
       added.push(cur);
-    } else if (prev.n !== cur.n || prev.v !== cur.v || prev.c.join(",") !== cur.c.join(",")) {
+    } else if (prev.n !== cur.n || prev.v !== cur.v || prev.d !== cur.d || prev.c.join(",") !== cur.c.join(",")) {
       modified.push(cur);
     }
   }

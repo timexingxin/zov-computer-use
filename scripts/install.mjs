@@ -31,7 +31,7 @@ const SKILL_NAMES = ["computer-use-orchestrator", "zov-computer-use"];
 
 function parseArgs(argv) {
   const opts = {
-    client: "auto", // auto | antigravity | claude | cursor | qoder | all
+    client: "auto", // auto | antigravity | claude | cursor | qoder | qoderwork | dsh | all
     home: homedir(),
     dryRun: false,
     uninstall: false,
@@ -54,7 +54,8 @@ function parseArgs(argv) {
       console.log(`Usage: node scripts/install.mjs [options]
 
 Options:
-  --client <auto|antigravity|claude|cursor|qoder|all>  Target AI agent client (default: auto)
+  --client <auto|antigravity|claude|cursor|qoder|qoderwork|dsh|all>
+                                                       Target AI agent client (default: auto)
   --home <path>                                        Override target HOME directory
   --preserve-skills                                    Keep existing SKILL.md files if already customized
   --dry-run                                            Preview actions without modifying files
@@ -104,11 +105,23 @@ function resolveClientTargets(targetHome, clientOpt) {
       mcpConfigPath: join(targetHome, ".qoder/mcp.json"),
       secondaryMcpConfigPath: join(targetHome, ".qoder/settings.json"),
     },
+    qoderwork: {
+      name: "QoderWork",
+      skillsDir: join(targetHome, ".qoderwork/skills"),
+      mcpConfigPath: null,
+    },
+    dsh: {
+      name: "DSH",
+      skillsDir: join(targetHome, ".dsh/skills"),
+      mcpConfigPath: null,
+    },
   };
 
   if (clientOpt === "all") {
     const base = [definitions.antigravity, definitions.claude, definitions.cursor];
     if (existsSync(join(targetHome, ".qoder"))) base.push(definitions.qoder);
+    if (existsSync(join(targetHome, ".qoderwork"))) base.push(definitions.qoderwork);
+    if (existsSync(join(targetHome, ".dsh"))) base.push(definitions.dsh);
     return base;
   }
   if (definitions[clientOpt]) {
@@ -125,6 +138,8 @@ function resolveClientTargets(targetHome, clientOpt) {
   }
   if (existsSync(join(targetHome, ".cursor"))) detected.push(definitions.cursor);
   if (existsSync(join(targetHome, ".qoder"))) detected.push(definitions.qoder);
+  if (existsSync(join(targetHome, ".qoderwork"))) detected.push(definitions.qoderwork);
+  if (existsSync(join(targetHome, ".dsh"))) detected.push(definitions.dsh);
 
   return detected.length > 0 ? detected : [definitions.antigravity];
 }
@@ -235,6 +250,28 @@ function expectedNativeHelperPath(baseDir) {
   return null;
 }
 
+function detectPreExistingServerPids(runtimeEntryPath) {
+  if (process.platform === "win32") return [];
+  try {
+    const out = execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    const pids = [];
+    for (const line of out.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const spaceIdx = trimmed.indexOf(" ");
+      if (spaceIdx <= 0) continue;
+      const pidNum = Number(trimmed.slice(0, spaceIdx).trim());
+      const cmd = trimmed.slice(spaceIdx + 1);
+      if (Number.isInteger(pidNum) && pidNum > 0 && pidNum !== process.pid && cmd.includes(runtimeEntryPath)) {
+        pids.push(pidNum);
+      }
+    }
+    return pids;
+  } catch {
+    return [];
+  }
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const isCustomSandboxHome = resolve(opts.home) !== resolve(homedir());
@@ -253,13 +290,15 @@ function main() {
 
   const kitHome = join(opts.home, ".local/share/zov-computer-use");
   const runtimeTarget = join(kitHome, "runtime");
+  const runtimeEntryJs = join(runtimeTarget, "dist", "bin", "server.js");
+  const preExistingServerPids = !isCustomSandboxHome ? detectPreExistingServerPids(runtimeEntryJs) : [];
   const nodeBin = process.execPath;
 
   const targets = resolveClientTargets(opts.home, opts.client);
 
   // Preflight: parse and validate ALL target MCP config files BEFORE touching any files on disk
   for (const t of targets) {
-    if (existsSync(t.mcpConfigPath)) {
+    if (t.mcpConfigPath && existsSync(t.mcpConfigPath)) {
       loadJsonSafe(t.mcpConfigPath, opts.dryRun);
     }
     if (t.secondaryMcpConfigPath && existsSync(t.secondaryMcpConfigPath)) {
@@ -405,23 +444,25 @@ function main() {
     }
     console.log(`[2/3] Installed skills (computer-use-orchestrator, zov-computer-use) -> ${t.skillsDir}`);
 
-    const cfg = loadJsonSafe(t.mcpConfigPath, opts.dryRun);
-    if (!cfg.mcpServers || typeof cfg.mcpServers !== "object" || Array.isArray(cfg.mcpServers)) {
-      cfg.mcpServers = {};
-    }
-    cfg.mcpServers["zov-cua"] =
-      t.name === "Claude Code"
-        ? { type: "stdio", ...serverEntry }
-        : t.name === "Qoder"
-          ? { ...serverEntry, timeout: 90000, disabled: false }
-          : serverEntry;
+    if (t.mcpConfigPath) {
+      const cfg = loadJsonSafe(t.mcpConfigPath, opts.dryRun);
+      if (!cfg.mcpServers || typeof cfg.mcpServers !== "object" || Array.isArray(cfg.mcpServers)) {
+        cfg.mcpServers = {};
+      }
+      cfg.mcpServers["zov-cua"] =
+        t.name === "Claude Code"
+          ? { type: "stdio", ...serverEntry }
+          : t.name === "Qoder"
+            ? { ...serverEntry, timeout: 90000, disabled: false }
+            : serverEntry;
 
-    if (!opts.dryRun) {
-      const bak = backupIfExists(t.mcpConfigPath, opts.dryRun);
-      if (bak) console.log(`      Backed up existing config -> ${bak}`);
-      writeJsonAtomic(t.mcpConfigPath, cfg);
+      if (!opts.dryRun) {
+        const bak = backupIfExists(t.mcpConfigPath, opts.dryRun);
+        if (bak) console.log(`      Backed up existing config -> ${bak}`);
+        writeJsonAtomic(t.mcpConfigPath, cfg);
+      }
+      console.log(`      Updated MCP config -> ${t.mcpConfigPath}`);
     }
-    console.log(`      Updated MCP config -> ${t.mcpConfigPath}`);
 
     if (t.secondaryMcpConfigPath && existsSync(t.secondaryMcpConfigPath)) {
       const secCfg = loadJsonSafe(t.secondaryMcpConfigPath, opts.dryRun);
@@ -440,30 +481,36 @@ function main() {
 
   // 3. Run read-only MCP handshake, helper binary smoke check & subagent guard probe
   if (!opts.dryRun && !opts.skipProbe && pyRunner) {
-    const primaryTarget = targets[0];
-    let probePy = join(primaryTarget.skillsDir, "zov-computer-use", "scripts", "rpc_probe.py");
+    const mcpTarget = targets.find((t) => Boolean(t.mcpConfigPath)) || targets[0];
+    let probePy = join(mcpTarget.skillsDir, "zov-computer-use", "scripts", "rpc_probe.py");
     if (!existsSync(probePy)) {
       probePy = join(rootDir, "skills", "zov-computer-use", "scripts", "rpc_probe.py");
     }
+    const probeArgs = mcpTarget.mcpConfigPath
+      ? [...pyRunner.prefixArgs, probePy, "--config", mcpTarget.mcpConfigPath, "--server", "zov-cua", "--guard"]
+      : [...pyRunner.prefixArgs, probePy, "--entry", runtimeEntryJs, "--node", nodeBin, "--guard"];
     console.log("[3/3] Verifying MCP stdio handshake, native helper readiness & subagent safety guard...");
-    execFileSync(
-      pyRunner.bin,
-      [...pyRunner.prefixArgs, probePy, "--config", primaryTarget.mcpConfigPath, "--server", "zov-cua", "--guard"],
-      {
-        env: { ...process.env, HOME: opts.home, USERPROFILE: opts.home },
-        stdio: "inherit",
-      }
-    );
+    execFileSync(pyRunner.bin, probeArgs, {
+      env: { ...process.env, HOME: opts.home, USERPROFILE: opts.home },
+      stdio: "inherit",
+    });
   } else {
     console.log("[3/3] Probe skipped (--dry-run or --skip-probe).");
   }
 
   console.log("\n[SUCCESS] Zov Computer Use is ready.");
   if (process.platform === "darwin") {
-    console.log("Next step on macOS: Ensure your terminal / agent app has Accessibility permission enabled in:");
-    console.log("  System Settings -> Privacy & Security -> Accessibility");
+    console.log("Next step on macOS:");
+    console.log("  1. Ensure your terminal / agent app has Accessibility permission enabled in:");
+    console.log("     System Settings -> Privacy & Security -> Accessibility");
+    console.log("  2. Reload MCP servers or restart your running agent client(s) so in-memory sessions pick up the updated runtime & tool schemas.");
+    if (preExistingServerPids.length > 0) {
+      console.log(
+        `     [Notice] Detected pre-existing zov-cua MCP server process(es) in memory (PID: ${preExistingServerPids.join(", ")}) — reload/restart client to replace older resident process(es).`
+      );
+    }
   } else if (process.platform === "win32") {
-    console.log("Next step on Windows: Restart your agent client to load the zov-cua MCP server.");
+    console.log("Next step on Windows: Restart or reload your agent client to load the updated zov-cua MCP server.");
   }
 }
 

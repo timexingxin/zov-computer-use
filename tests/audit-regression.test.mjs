@@ -224,7 +224,10 @@ if (args[0] === "list-apps") {
     };
 
     const evilPayload = 'calc"; Invoke-Expression "evil"; & calc.exe | powershell -enc AAA';
-    await win.launchApp(evilPayload, false);
+    await assert.rejects(
+      () => win.launchApp(evilPayload, false),
+      (err) => err.code === "app_not_found"
+    );
     assert.deepEqual(capturedArgv[0], ["launch-app", "--target", evilPayload, "--activate", "0"]);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -663,10 +666,16 @@ test(
     assert.notEqual(badChord.status, 0);
     assert.equal(JSON.parse(badChord.stdout).code, "invalid_argument");
 
-    // O10: sequential flag parser handles value equal to flag name ("--pid") without misparsing
-    const dashVal = JSON.parse(run(["key", "--key", "--pid", "--dry-run", "1"]).stdout);
+    // O10: sequential flag parser handles value equal to flag name ("--pid") without misparsing,
+    // while key --dry-run strictly rejects unrecognized multi-char key names
+    const dashVal = JSON.parse(run(["type-unicode", "--text", "--pid", "--dry-run", "1"]).stdout);
     assert.equal(dashVal.ok, true);
-    assert.equal(dashVal.key, "--pid");
+    assert.equal(dashVal.dry_run, true);
+    assert.equal(dashVal.length, 5);
+
+    const dashKeyRejected = run(["key", "--key", "--pid", "--dry-run", "1"]);
+    assert.equal(dashKeyRejected.status, 1);
+    assert.equal(JSON.parse(dashKeyRejected.stdout).code, "invalid_argument");
 
     // R1: window-op with invalid/nonexistent window-id fails closed with window_not_found (never touches arbitrary windows)
     const winZero = run(["window-op", "--op", "minimize", "--window-id", "0"]);

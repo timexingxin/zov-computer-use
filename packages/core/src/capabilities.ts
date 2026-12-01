@@ -40,6 +40,7 @@ export interface PlatformCapabilities {
   control: {
     kill_switch: boolean;
   };
+  background_session?: Record<string, unknown>;
 }
 
 export function getPlatformCapabilities(platform: string = process.platform): PlatformCapabilities {

@@ -31,7 +31,7 @@ This skill orchestrates native desktop automation on **macOS** and **Windows** a
 
 | Backend | Primary Characteristics & Operational Boundaries |
 | --- | --- |
-| `zov-cua` (**Zov Computer Use** `v1.3.0`) | Dual-native MCP server (`@zov/mcp-server`): compiled Swift `ApplicationServices` + `CoreGraphics` + `SkyLight` (`macos-ax-helper`) on **macOS 13+** and compiled C# UI Automation + Win32 `PrintWindow`/`SendInput`/`ShellExecuteExW` (`windows-uia-helper.exe`) on **Windows 10/11**. Provides per-window stable semantic handles (`h_*`), compact/diff tree compression with redundant `statictext` deduplication, native MCP `ImageContent` `1x` point-aligned screenshots (`output_path` supported), atomic `return_state="compact"`, TOCTOU identity checks, password redaction, and background-safe `click`/`scroll`/`key`/`set_value`/`perform_action` with zero external binary dependencies. |
+| `zov-cua` (**Zov Computer Use** `v1.4.0`) | Dual-native MCP server (`@zov/mcp-server`): compiled Swift `ApplicationServices` + `CoreGraphics` + `SkyLight` (`macos-ax-helper`) on **macOS 13+** and compiled C# UI Automation + Win32 `PrintWindow`/`SendInput`/`ShellExecuteExW` (`windows-uia-helper.exe`) on **Windows 10/11**. Provides per-window stable semantic handles (`h_*`), compact/diff tree compression with metadata-preserving `statictext` deduplication, native MCP `ImageContent` `1x` point-aligned screenshots (symlink/overwrite-safe `.png` `output_path`), atomic `return_state="compact"`, joint identifier+label TOCTOU checks, password redaction, out-of-band `stop_computer_control` preemption, and background-safe `click`/`scroll`/`key`/`set_value`/`perform_action` with zero external binary dependencies. |
 
 ## 4. Single-Writer & Main-Agent Serialization
 
@@ -46,5 +46,5 @@ This skill orchestrates native desktop automation on **macOS** and **Windows** a
 
 ## 6. Kill-Switch & Post-Stop Recovery
 
-- `stop_computer_control` acts as a session-level kill switch, not a temporary window lock release. Once invoked (`"Computer control was stopped ... Start a new session"`), all subsequent calls on the same MCP session (both mutating and observation tools, except `get_capabilities`, `wait`, and `stop_computer_control`) fail closed and tracked held mouse inputs are released.
+- `stop_computer_control` acts as a session-level kill switch, not a temporary window lock release. Over `stdio`, it preempts in-flight `hold_key` and `wait` calls out-of-band; once invoked (`"Computer control was stopped ... Start a new session"`), all subsequent calls on the same MCP session (both mutating and observation tools, except `get_capabilities`, `wait`, and `stop_computer_control`) fail closed and both tracked held mouse buttons and held keys are released.
 - Do not loop `request_access` or mutate runtime directories to bypass a stopped session. Resume only in a newly authorized MCP session after confirming prior actions have settled, and never automatically replay the halted action.

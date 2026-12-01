@@ -67,8 +67,8 @@ Two target formats are supported:
 Rules:
 - Always prefer an element target when the observed AX/UIA tree contains the control.
 - Never translate image pixel coordinates into an element target.
-- **Display Scaling & Native `ImageContent` (`v1.3.0`)**:
-  - `screenshot` and `get_app_state(include_screenshot=true)` return standard MCP `ImageContent` (`{ type: "image", data, mimeType: "image/png" }`) alongside lightweight JSON metadata (`bounds`, `width`, `height`, `scale_factor`, optional `output_path`).
+- **Display Scaling & Native `ImageContent` (`v1.4.0`)**:
+  - `screenshot` and `get_app_state(include_screenshot=true)` return standard MCP `ImageContent` (`{ type: "image", data, mimeType: "image/png" }`) alongside lightweight JSON metadata (`bounds`, `width`, `height`, `scale_factor`, optional `.png` `output_path` with path-traversal, symlink, and non-overwrite protection).
   - **macOS (`1px == 1pt` by default)**: `screenshot` captures shadow-free windows (`screencapture -x -o -l <window_id>`) and downsamples Retina rasters to `1x` logical points by default (`width === point_width`, `scale_factor === 1`), so pixel coordinates map 1:1 to Quartz points (`x = bounds.x + px_x`, `y = bounds.y + px_y`). Only if `native_resolution: true` is passed must pixel offsets be divided by `scale_factor`.
   - **Windows Per-Monitor DPI v2**: `windows-uia-helper.exe` runs Per-Monitor DPI Aware v2, so `bounds`, `screenshot` pixels, and `click` / `move_pointer` coordinates all share native physical screen pixels directly (`x = bounds.x + px_x`, `y = bounds.y + px_y` for window captures).
 
@@ -101,7 +101,7 @@ Strategy modes:
 
 - When an error reports `action_sent: true` (including `code: "timeout"` on any mutating click, key, or typing tool), partial or full GUI input may already have been delivered to the OS—**never blindly replay the action**; always call `get_app_state` first to verify what already took effect.
 - Only when `action_sent: false` (e.g., `stale_handle`, `element_not_found`, `invalid_argument`, `foreground_required`) has zero OS input been sent; re-observe with `get_app_state` to obtain a fresh `state_id` or resolve occlusion before retrying.
-- Call `stop_computer_control` to halt automation immediately in any unexpected state. Once stopped, all subsequent calls on the session (except `get_capabilities`, `wait`, and `stop_computer_control`) fail closed and tracked held mouse buttons are released.
+- Call `stop_computer_control` to halt automation immediately in any unexpected state. Over `stdio`, `stop_computer_control` preempts in-flight `hold_key` and `wait` operations out-of-band; once stopped, all subsequent calls on the session (except `get_capabilities`, `wait`, and `stop_computer_control`) fail closed and both tracked held mouse buttons and held keys (`hold_key`) are released.
 
 ## 7. Tool Surface Summary (47 Tools)
 

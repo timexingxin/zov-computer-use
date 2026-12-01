@@ -12,8 +12,10 @@ import {
   UnsupportedPlatformError,
   computeStateDiff,
   getPlatformCapabilities,
+  normalizeModifiersInput,
   redactElementSecrets,
   reduceToCompactState,
+  validateSafeOutputPath,
 } from "@zov/core";
 import { MacOSAdapter } from "@zov/platform-macos";
 import { WindowsAdapter } from "@zov/platform-windows";
@@ -143,63 +145,25 @@ function validateTargetObject(target: any, toolName: string): void {
     if (target.state_id !== undefined && (typeof target.state_id !== "string" || target.state_id.trim().length === 0)) {
       throw new InvalidArgumentError(`${toolName}: element target.state_id must be a non-empty string`);
     }
+    if (target.handle !== undefined && (typeof target.handle !== "string" || target.handle.trim().length === 0)) {
+      throw new InvalidArgumentError(`${toolName}: element target.handle must be a non-empty string`);
+    }
+    if (target.name !== undefined && typeof target.name !== "string") {
+      throw new InvalidArgumentError(`${toolName}: element target.name must be a string`);
+    }
+    if (target.role !== undefined && (typeof target.role !== "string" || target.role.trim().length === 0)) {
+      throw new InvalidArgumentError(`${toolName}: element target.role must be a non-empty string`);
+    }
     const hasIndex = target.index !== undefined;
     const hasHandle = typeof target.handle === "string" && target.handle.length > 0;
     const hasName = typeof target.name === "string" && target.name.length > 0;
     if (hasIndex && (!Number.isInteger(target.index) || target.index < 0)) {
       throw new InvalidArgumentError(`${toolName}: element target.index must be a non-negative integer`);
     }
-    if (target.handle !== undefined && typeof target.handle !== "string") {
-      throw new InvalidArgumentError(`${toolName}: element target.handle must be a string`);
-    }
     if (!hasIndex && !hasHandle && !hasName) {
       throw new InvalidArgumentError(`${toolName}: element target requires 'index' or 'handle'`);
     }
   }
-}
-
-const VALID_MODIFIERS = new Set([
-  "cmd",
-  "command",
-  "meta",
-  "super",
-  "win",
-  "windows",
-  "ctrl",
-  "control",
-  "alt",
-  "option",
-  "opt",
-  "shift",
-]);
-
-function validateModifierTokens(tokens: unknown[], toolName: string): void {
-  for (const tok of tokens) {
-    if (typeof tok !== "string" || !VALID_MODIFIERS.has(tok.trim().toLowerCase())) {
-      throw new InvalidArgumentError(
-        `${toolName}: invalid modifier '${String(tok)}' (expected cmd/ctrl/alt/option/shift)`
-      );
-    }
-  }
-}
-
-function normalizeModifiersInput(modsRaw: unknown, toolName: string): string[] | undefined {
-  if (modsRaw === undefined || modsRaw === null) return undefined;
-  if (Array.isArray(modsRaw)) {
-    validateModifierTokens(modsRaw, toolName);
-    return modsRaw.map((m) => String(m).trim().toLowerCase());
-  }
-  if (typeof modsRaw === "string") {
-    const trimmed = modsRaw.trim();
-    if (!trimmed) return undefined;
-    const parts = trimmed.split("+").map((s) => s.trim());
-    if (parts.some((p) => p.length === 0)) {
-      throw new InvalidArgumentError(`${toolName}: malformed modifier chord '${modsRaw}'`);
-    }
-    validateModifierTokens(parts, toolName);
-    return parts.map((p) => p.toLowerCase());
-  }
-  throw new InvalidArgumentError(`${toolName}: 'modifiers' must be an array of strings or chord string`);
 }
 
 function validateAppRefObject(appRef: Record<string, any>, toolName: string): void {
@@ -328,14 +292,31 @@ function validateToolArgs(toolDef: ToolDefinition, args: Record<string, any>): v
   if (args.pid !== undefined && (!Number.isInteger(args.pid) || args.pid <= 0)) {
     throw new InvalidArgumentError(`${toolDef.name}: 'pid' must be a positive integer`);
   }
-  if (args.output_path !== undefined && args.output_path.trim().length === 0) {
-    throw new InvalidArgumentError(`${toolDef.name}: 'output_path' must be a non-empty string`);
+  if (args.output_path !== undefined) {
+    validateSafeOutputPath(args.output_path);
   }
   if (args.app_ref !== undefined) {
     validateAppRefObject(args.app_ref, toolDef.name);
   }
   if (args.target !== undefined) {
     validateTargetObject(args.target, toolDef.name);
+  }
+  if (
+    toolDef.name === "find_element" ||
+    toolDef.name === "click_element" ||
+    toolDef.name === "set_element_value"
+  ) {
+    if (typeof args.name !== "string" || args.name.trim().length === 0) {
+      throw new InvalidArgumentError(`${toolDef.name}: 'name' must be a non-empty string`);
+    }
+    if (args.role !== undefined && (typeof args.role !== "string" || args.role.trim().length === 0)) {
+      throw new InvalidArgumentError(`${toolDef.name}: 'role' must be a non-empty string`);
+    }
+  }
+  if (toolDef.name === "perform_action") {
+    if (typeof args.action !== "string" || args.action.trim().length === 0) {
+      throw new InvalidArgumentError("perform_action: 'action' must be a non-empty string");
+    }
   }
 
   if (toolDef.name === "left_click_drag") {
@@ -415,16 +396,15 @@ function disambiguateCompactMatches(
   return narrowed;
 }
 
-export function createPlatformAdapter(): PlatformAdapter {
-  switch (process.platform) {
+export function createPlatformAdapter(platform: string = process.platform): PlatformAdapter {
+  switch (platform) {
     case "darwin":
       return new MacOSAdapter();
     case "win32":
       return new WindowsAdapter();
     case "linux":
-      return new LinuxAdapter();
     default:
-      return new MacOSAdapter();
+      return new LinuxAdapter(platform);
   }
 }
 
@@ -432,6 +412,8 @@ export class MCPServer {
   private adapter: PlatformAdapter;
   private lastStateMap = new Map<string, AppState>();
   private stateIdToAppRef = new Map<string, AppRef>();
+  private activeWaitAbortControllers = new Set<AbortController>();
+  private lastKillSwitchSeq = 0;
   private isControlHalted = false;
 
   constructor(adapter?: PlatformAdapter) {
@@ -462,16 +444,17 @@ export class MCPServer {
     const safeState = sanitizeState(rawState);
     const { cleanState, screenshotBase64 } = stripBase64FromState(safeState);
 
-    const resolvedWinId = requestedRef?.window_id ?? cleanState.active_window?.id;
+    // Isolate whole-app observations (`${pid}:all`) from explicit single-window observations (`${pid}:${window_id}`)
+    const scopedWinId = requestedRef?.window_id;
     const canonicalRef: AppRef = {
       pid: cleanState.app.pid,
       name: cleanState.app.name,
       ...(cleanState.app.bundle_id ? { bundle_id: cleanState.app.bundle_id } : {}),
-      ...(resolvedWinId ? { window_id: resolvedWinId } : {}),
+      ...(scopedWinId ? { window_id: scopedWinId } : {}),
     };
 
-    // Key diff baseline deterministically by resolved pid + window scope (never raw name vs pid mismatch, and never retaining base64!)
-    const appKey = `${cleanState.app.pid}:${resolvedWinId ?? "all"}`;
+    // Key diff baseline deterministically by resolved pid + explicit window scope (never retaining base64!)
+    const appKey = `${cleanState.app.pid}:${scopedWinId ?? "all"}`;
     const prevState = this.lastStateMap.get(appKey);
     if (this.lastStateMap.has(appKey)) this.lastStateMap.delete(appKey);
     this.lastStateMap.set(appKey, cleanState);
@@ -523,7 +506,8 @@ export class MCPServer {
   async handleCallTool(
     name: string,
     args: Record<string, any> = {},
-    meta?: Record<string, any>
+    meta?: Record<string, any>,
+    arrivalSeq?: number
   ): Promise<{
     content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
     structuredContent?: Record<string, any>;
@@ -543,7 +527,7 @@ export class MCPServer {
     }
 
     try {
-      const result = await this.dispatchTool(name, args);
+      const result = await this.dispatchTool(name, args, arrivalSeq);
       if (isMcpRichResponse(result)) {
         return { content: result.__mcpContentBlocks };
       }
@@ -574,7 +558,7 @@ export class MCPServer {
     }
   }
 
-  private async dispatchTool(name: string, args: Record<string, any>): Promise<any> {
+  private async dispatchTool(name: string, args: Record<string, any>, arrivalSeq?: number): Promise<any> {
     if (
       this.isControlHalted &&
       name !== "stop_computer_control" &&
@@ -596,7 +580,11 @@ export class MCPServer {
       throw new UnsupportedPlatformError("select_text", this.adapter.platform);
     }
 
-    if (this.adapter.platform === "linux" && !PLATFORM_AGNOSTIC_TOOLS.has(name)) {
+    if (
+      this.adapter.platform !== "darwin" &&
+      this.adapter.platform !== "win32" &&
+      !PLATFORM_AGNOSTIC_TOOLS.has(name)
+    ) {
       throw new UnsupportedPlatformError(name, this.adapter.platform);
     }
 
@@ -604,8 +592,18 @@ export class MCPServer {
 
     switch (name) {
       // --- Capability Registry ---
-      case "get_capabilities":
-        return getPlatformCapabilities(this.adapter.platform);
+      case "get_capabilities": {
+        const caps = getPlatformCapabilities(this.adapter.platform);
+        if (typeof this.adapter.getRuntimeDiagnostics === "function") {
+          try {
+            const diag = await this.adapter.getRuntimeDiagnostics();
+            if (diag && typeof diag === "object") {
+              caps.background_session = diag;
+            }
+          } catch {}
+        }
+        return caps;
+      }
 
       // --- Observation ---
       case "list_apps":
@@ -813,10 +811,11 @@ export class MCPServer {
       case "press_key":
       case "key": {
         const keyInput = args.key ?? args.text;
+        const parsedMods = normalizeModifiersInput(args.modifiers, name);
         if (typeof args.repeat === "number" && args.repeat === 0) {
           return { ok: true, action: "press_key", action_sent: false, receipt: "repeat=0 no-op" };
         }
-        const keyReceipt = await this.adapter.pressKey(keyInput, args.modifiers, {
+        const keyReceipt = await this.adapter.pressKey(keyInput, parsedMods, {
           appRef: args.app_ref,
           repeat: typeof args.repeat === "number" ? args.repeat : undefined,
           strategy: args.strategy,
@@ -834,6 +833,7 @@ export class MCPServer {
 
       case "hold_key": {
         const holdKeyInput = args.key ?? args.text;
+        const parsedMods = normalizeModifiersInput(args.modifiers, name);
         const durationMs =
           args.duration_ms !== undefined
             ? args.duration_ms
@@ -841,11 +841,11 @@ export class MCPServer {
               ? Math.round(args.duration * 1000)
               : 500;
         const holdReceipt = this.adapter.holdKey
-          ? await this.adapter.holdKey(holdKeyInput, durationMs, args.modifiers, {
+          ? await this.adapter.holdKey(holdKeyInput, durationMs, parsedMods, {
               appRef: args.app_ref,
               strategy: args.strategy,
             })
-          : await this.adapter.pressKey(holdKeyInput, args.modifiers, {
+          : await this.adapter.pressKey(holdKeyInput, parsedMods, {
               appRef: args.app_ref,
               strategy: args.strategy,
             });
@@ -978,6 +978,10 @@ export class MCPServer {
 
       case "stop_computer_control":
         this.isControlHalted = true;
+        for (const ac of [...this.activeWaitAbortControllers]) {
+          ac.abort();
+        }
+        this.activeWaitAbortControllers.clear();
         await this.adapter.releaseHeldInputs?.();
         return {
           ok: true,
@@ -987,8 +991,28 @@ export class MCPServer {
 
       case "wait": {
         const ms = args.ms ?? 1000;
-        await new Promise((r) => setTimeout(r, ms));
-        return { ok: true, waited_ms: ms };
+        if (typeof arrivalSeq === "number" && arrivalSeq < this.lastKillSwitchSeq) {
+          return { ok: true, waited_ms: 0, aborted: true };
+        }
+        const startedAt = Date.now();
+        await new Promise<void>((resolveWait) => {
+          const ac = new AbortController();
+          const timer = setTimeout(() => {
+            this.activeWaitAbortControllers.delete(ac);
+            resolveWait();
+          }, ms);
+          ac.signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              this.activeWaitAbortControllers.delete(ac);
+              resolveWait();
+            },
+            { once: true }
+          );
+          this.activeWaitAbortControllers.add(ac);
+        });
+        return { ok: true, waited_ms: Math.min(ms, Math.max(0, Date.now() - startedAt)) };
       }
 
       case "read_clipboard":
@@ -1017,6 +1041,7 @@ export class MCPServer {
 
     let requestQueue = Promise.resolve();
     let shuttingDown = false;
+    let lineArrivalSeq = 0;
 
     const cleanExit = (code = 0) => {
       if (shuttingDown) return;
@@ -1028,7 +1053,7 @@ export class MCPServer {
         .finally(() => process.exit(code));
     };
 
-    const processLine = async (line: string) => {
+    const processLine = async (line: string, arrivalSeq?: number) => {
       const trimmed = line.trim();
       if (!trimmed) return;
 
@@ -1132,7 +1157,7 @@ export class MCPServer {
           const toolName = params.name;
           const toolArgs = params?.arguments ?? {};
           const toolMeta = params?._meta;
-          const result = await this.handleCallTool(toolName, toolArgs, toolMeta);
+          const result = await this.handleCallTool(toolName, toolArgs, toolMeta, arrivalSeq);
           sendResponse({
             jsonrpc: "2.0",
             id: responseId,
@@ -1206,7 +1231,37 @@ export class MCPServer {
 
         const fullLine = buffer + segment;
         buffer = "";
-        requestQueue = requestQueue.then(() => processLine(fullLine)).catch(() => {});
+        const seq = ++lineArrivalSeq;
+        let isUrgentKillSwitch = false;
+        try {
+          const peek = JSON.parse(fullLine);
+          if (
+            peek &&
+            typeof peek === "object" &&
+            !Array.isArray(peek) &&
+            peek.jsonrpc === "2.0" &&
+            Object.prototype.hasOwnProperty.call(peek, "id") &&
+            peek.id !== undefined &&
+            peek.method === "tools/call" &&
+            peek.params?.name === "stop_computer_control"
+          ) {
+            isUrgentKillSwitch = true;
+          }
+        } catch {}
+
+        if (isUrgentKillSwitch) {
+          // Out-of-band preemption: never block emergency stop_computer_control behind in-flight hold_key or wait,
+          // and mark lastKillSwitchSeq immediately so earlier queued lines in the same chunk also abort cleanly!
+          this.lastKillSwitchSeq = seq;
+          this.isControlHalted = true;
+          for (const ac of [...this.activeWaitAbortControllers]) {
+            ac.abort();
+          }
+          this.activeWaitAbortControllers.clear();
+          void processLine(fullLine, seq).catch(() => {});
+        } else {
+          requestQueue = requestQueue.then(() => processLine(fullLine, seq)).catch(() => {});
+        }
       }
     });
 

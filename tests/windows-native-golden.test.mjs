@@ -149,8 +149,11 @@ test("WindowsAdapter: semantic UIA Invoke, background setValue, IsPassword redac
   assert.equal(clearRes.isError, undefined);
   const keyCalls = calls.filter((c) => c[0] === "key");
   assert.equal(keyCalls.length, 2);
-  assert.deepEqual(keyCalls[0], ["key", "--key", "a", "--modifiers", "ctrl"]);
-  assert.deepEqual(keyCalls[1], ["key", "--key", "backspace"]);
+  assert.deepEqual(keyCalls[0], ["key", "--key", "a", "--modifiers", "ctrl", "--pid", "7001"]);
+  assert.deepEqual(keyCalls[1], ["key", "--key", "backspace", "--pid", "7001"]);
+  const typeCalls = calls.filter((c) => c[0] === "type-unicode");
+  assert.equal(typeCalls.length, 1);
+  assert.deepEqual(typeCalls[0], ["type-unicode", "--text", "Fresh line", "--pid", "7001"]);
 });
 
 test("WindowsAdapter: mutating timeout reports actionSent=true and post-send UIA failure never double-clicks via fallback", async () => {

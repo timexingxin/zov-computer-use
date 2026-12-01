@@ -92,7 +92,10 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
       properties: {
         window_id: { type: "number", description: "Optional specific window ID to capture (shadow-free)" },
         display_id: { type: "number", description: "Optional 1-based display index to capture" },
-        output_path: { type: "string", description: "Optional file path to save the captured PNG" },
+        output_path: {
+          type: "string",
+          description: "Optional .png file path to save the captured PNG (rejects '..' traversal, symlinks, and overwriting existing non-temp files)",
+        },
         native_resolution: {
           type: "boolean",
           default: false,
@@ -358,9 +361,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
         strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
         return_state: { type: "string", enum: ["compact", "full", "none"] },
         modifiers: {
-          type: "array",
-          items: { type: "string" },
-          description: "e.g. ['cmd'], ['ctrl'], ['alt'], ['shift']",
+          description: "Optional modifier chord string (e.g. 'cmd+shift') or array of modifier names (e.g. ['cmd', 'shift'])",
         },
       },
     },
@@ -377,7 +378,9 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
         repeat: { type: "number", minimum: 0, maximum: 100 },
         strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
         return_state: { type: "string", enum: ["compact", "full", "none"] },
-        modifiers: { type: "array", items: { type: "string" } },
+        modifiers: {
+          description: "Optional modifier chord string (e.g. 'cmd+shift') or array of modifier names",
+        },
       },
     },
   },
@@ -405,7 +408,9 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
         text: { type: "string" },
         duration_ms: { type: "number", minimum: 0, maximum: 10000, default: 500 },
         duration: { type: "number", minimum: 0, maximum: 10, description: "Optional duration in seconds (0..10)" },
-        modifiers: { type: "array", items: { type: "string" } },
+        modifiers: {
+          description: "Optional modifier chord string (e.g. 'cmd+shift') or array of modifier names",
+        },
         app_ref: { type: "object" },
         strategy: { type: "string", enum: ["auto", "a11y", "event"], default: "auto" },
         return_state: { type: "string", enum: ["compact", "full", "none"] },
@@ -620,7 +625,7 @@ export const TOOLS_MANIFEST: ToolDefinition[] = [
   },
   {
     name: "stop_computer_control",
-    description: "Emergency kill switch: halts all subsequent session calls (except get_capabilities/wait/stop_computer_control) and releases tracked held inputs.",
+    description: "Emergency kill switch: preempts in-flight waits/holds over stdio, halts all subsequent session calls (except get_capabilities/wait/stop_computer_control), and releases tracked held mouse buttons and held keys.",
     inputSchema: {
       type: "object",
       properties: {},

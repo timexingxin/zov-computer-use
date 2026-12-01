@@ -585,6 +585,18 @@ test("Bug 7 & Bug 10: Localized macOS app name resolution ('Finder' <-> '访达'
     const focusedCount = wins.filter((w) => w.is_focused).length;
     assert.ok(focusedCount <= 1, "At most one window may report is_focused=true");
     assert.ok(!wins.some((w) => w.app_name === "Cua Driver"), "Accessory overlay Cua Driver must be filtered");
+
+    // Non-vacuous CI check: verify running .accessory system daemons exist on Darwin and zero .accessory PIDs appear in unfiltered list-windows
+    const regApps = JSON.parse(spawnSync(macHelperBin, ["list-apps"], { encoding: "utf-8", timeout: 5000 }).stdout);
+    const allApps = JSON.parse(
+      spawnSync(macHelperBin, ["list-apps", "--include-accessory"], { encoding: "utf-8", timeout: 5000 }).stdout
+    );
+    const regPids = new Set(regApps.map((a) => a.pid));
+    const accessoryOnlyPids = new Set(allApps.filter((a) => !regPids.has(a.pid)).map((a) => a.pid));
+    assert.ok(accessoryOnlyPids.size > 0, "macOS session must have at least one .accessory process for non-vacuous filtering check");
+    for (const w of wins) {
+      assert.equal(accessoryOnlyPids.has(w.pid), false, `Accessory process window leaked into unfiltered list-windows: ${w.app_name} (pid=${w.pid})`);
+    }
   }
 });
 
